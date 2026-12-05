@@ -58,18 +58,6 @@ import org.telegram.ui.Components.LayoutHelper;
 import org.telegram.ui.Components.RecyclerListView;
 import org.telegram.ui.Components.SizeNotifierFrameLayout;
 import org.telegram.ui.Components.StickersAlert;
-import org.telegram.ui.Components.blur3.BlurredBackgroundDrawableViewFactory;
-import org.telegram.ui.Components.blur3.DownscaleScrollableNoiseSuppressor;
-import org.telegram.ui.Components.blur3.ViewGroupPartRenderer;
-import org.telegram.ui.Components.blur3.capture.IBlur3Capture;
-import org.telegram.ui.Components.blur3.drawable.color.impl.BlurredBackgroundProviderImpl;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSource;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceBitmap;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceRenderNode;
-import org.telegram.ui.Components.blur3.source.BlurredBackgroundSourceWrapped;
-import org.telegram.ui.Components.chat.ViewPositionWatcher;
-import org.telegram.ui.Components.chat.WallpaperBitmapProvider;
-import org.telegram.ui.Components.chat.layouts.ChatActivityFadeView;
 import org.telegram.ui.ContactAddActivity;
 import org.telegram.ui.ProfileActivity;
 import org.telegram.ui.recyclerview.ChatListItemAnimator;
@@ -112,32 +100,8 @@ public abstract class NekoDelegateFragment extends BaseFragment implements Notif
 
     protected class ScrimFrameLayout extends SizeNotifierFrameLayout {
 
-        private final WallpaperBitmapProvider wallpaperBitmapProvider = new WallpaperBitmapProvider();
-        private final BlurredBackgroundSourceWrapped glassBackgroundSourceWallpaper = new BlurredBackgroundSourceWrapped();
-
         public ScrimFrameLayout(Context context) {
             super(context);
-        }
-
-        @Override
-        public void onUpdateBackgroundDrawable(Drawable drawable) {
-            super.onUpdateBackgroundDrawable(drawable);
-            BlurredBackgroundSource source = wallpaperBitmapProvider.updateSourceFromBackgroundViewDrawable(drawable);
-            glassBackgroundSourceWallpaper.setSource(source);
-            updateGlassBackgroundSourceSize();
-        }
-
-        @Override
-        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-            super.onMeasure(widthMeasureSpec, heightMeasureSpec);
-            updateGlassBackgroundSourceSize();
-        }
-
-        private void updateGlassBackgroundSourceSize() {
-            BlurredBackgroundSource source = glassBackgroundSourceWallpaper.getSource();
-            if (source instanceof BlurredBackgroundSourceBitmap bitmapSource) {
-                bitmapSource.setParentSize(getMeasuredWidth(), getMeasuredHeight(), 0);
-            }
         }
 
         @Override
@@ -147,110 +111,20 @@ public abstract class NekoDelegateFragment extends BaseFragment implements Notif
         }
     }
 
+    private RecyclerListView glassListView;
+
+    @Override
+    protected org.telegram.ui.Components.RecyclerListView getListViewForSimpleGlass() {
+        return glassListView;
+    }
+
+    /**
+     * Nagram: glass for the header of the list screens. The capture, the action bar and the fade are
+     * all wired by the base fragment now (see BaseFragment#performCreateViewImpl and BaseFragmentSimpleGlass);
+     * this just lets it know which list to use.
+     */
     protected void setupGlassActionBar(@NonNull ViewGroup container, @NonNull RecyclerListView listView) {
-        if (actionBar == null) {
-            return;
-        }
-        BlurredBackgroundSource source;
-        if (container instanceof ScrimFrameLayout scrimFrameLayout) {
-            source = scrimFrameLayout.glassBackgroundSourceWallpaper;
-        } else {
-            BlurredBackgroundSourceWrapped sourceWallpaper = new BlurredBackgroundSourceWrapped();
-            sourceWallpaper.setSource(new WallpaperBitmapProvider().updateSourceFromBackgroundViewDrawable(Theme.getCachedWallpaper()));
-            source = sourceWallpaper;
-        }
-        BlurredBackgroundDrawableViewFactory wallpaperDrawableFactory = new BlurredBackgroundDrawableViewFactory(source);
-        ViewPositionWatcher viewPositionWatcher = new ViewPositionWatcher(container);
-        wallpaperDrawableFactory.setSourceRootView(viewPositionWatcher, container);
-        BlurredBackgroundDrawableViewFactory actionBarDrawableFactory = wallpaperDrawableFactory;
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SharedConfig.chatBlurEnabled()) {
-            boolean liquidGlassEnabled = LiteMode.isEnabled(LiteMode.FLAG_LIQUID_GLASS);
-            BlurredBackgroundSourceRenderNode contentGlassSource = new BlurredBackgroundSourceRenderNode(source);
-            DownscaleScrollableNoiseSuppressor contentGlassNoiseSuppressor = new DownscaleScrollableNoiseSuppressor();
-            contentGlassSource.setUnderSource(source);
-            contentGlassSource.setScrollableNoiseSuppressor(contentGlassNoiseSuppressor, DownscaleScrollableNoiseSuppressor.DRAW_GLASS);
-            actionBarDrawableFactory = new BlurredBackgroundDrawableViewFactory(contentGlassSource);
-            actionBarDrawableFactory.setSourceRootView(viewPositionWatcher, container);
-            actionBarDrawableFactory.setLiquidGlassEffectAllowed(liquidGlassEnabled);
-            setupContentGlassSource(container, listView, contentGlassSource, contentGlassNoiseSuppressor, liquidGlassEnabled ? dp(8) : dp(48));
-        }
-        actionBar.setAddToContainer(false);
-        actionBar.setCastShadows(false);
-        actionBar.setOccupyStatusBar(!AndroidUtilities.isTablet());
-        actionBar.setupGlass(actionBarDrawableFactory, BlurredBackgroundProviderImpl.topPanelChatActivity(getResourceProvider()));
-        AndroidUtilities.removeFromParent(actionBar);
-        ChatActivityFadeView fadeView = new ChatActivityFadeView(container.getContext());
-        fadeView.setup(wallpaperDrawableFactory);
-        fadeView.setFadeHeightTop(dp(48));
-        fadeView.setFadeHeightBottom(0);
-        container.addOnLayoutChangeListener((v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
-            fadeView.setFadeZoneTop(actionBar.getBottom() + dp(2));
-            applyGlassMessageListPadding(listView, listView.getPaddingBottom());
-        });
-        container.addView(fadeView, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT));
-        container.addView(actionBar, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.WRAP_CONTENT, Gravity.TOP));
-    }
-
-    @RequiresApi(Build.VERSION_CODES.S)
-    private void setupContentGlassSource(@NonNull ViewGroup container, @NonNull RecyclerListView listView, @NonNull BlurredBackgroundSourceRenderNode source, @NonNull DownscaleScrollableNoiseSuppressor noiseSuppressor, int capturePadding) {
-        ContentGlassSourceUpdater updater = new ContentGlassSourceUpdater(container, listView, source, noiseSuppressor, capturePadding);
-        View.OnLayoutChangeListener updateListener = (v, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> updater.requestUpdate();
-        container.addOnLayoutChangeListener(updateListener);
-        listView.addOnLayoutChangeListener(updateListener);
-        listView.addOnScrollListener(new RecyclerView.OnScrollListener() {
-            @Override
-            public void onScrolled(@NonNull RecyclerView recyclerView, int dx, int dy) {
-                noiseSuppressor.onScrolled(dx, dy);
-                updater.requestUpdate();
-            }
-        });
-        source.setOnDrawablesRelativePositionChangeListener(updater::requestUpdate);
-        updater.requestUpdate();
-    }
-
-    @RequiresApi(Build.VERSION_CODES.S)
-    private final class ContentGlassSourceUpdater {
-
-        private final ViewGroup container;
-        private final BlurredBackgroundSourceRenderNode source;
-        private final DownscaleScrollableNoiseSuppressor noiseSuppressor;
-        private final int capturePadding;
-        private final ArrayList<RectF> positions = new ArrayList<>();
-        private final ArrayList<RectF> positionsMerged = new ArrayList<>();
-        private final IBlur3Capture capture;
-        private boolean updateScheduled;
-
-        private ContentGlassSourceUpdater(@NonNull ViewGroup container, @NonNull RecyclerListView listView, @NonNull BlurredBackgroundSourceRenderNode source, @NonNull DownscaleScrollableNoiseSuppressor noiseSuppressor, int capturePadding) {
-            this.container = container;
-            this.source = source;
-            this.noiseSuppressor = noiseSuppressor;
-            this.capturePadding = capturePadding;
-            this.capture = new ViewGroupPartRenderer(listView, container, listView::drawChild);
-        }
-
-        private void requestUpdate() {
-            if (updateScheduled) {
-                return;
-            }
-            updateScheduled = true;
-            container.post(() -> {
-                updateScheduled = false;
-                update();
-            });
-        }
-
-        private void update() {
-            if (container.getWidth() == 0 || container.getHeight() == 0) {
-                return;
-            }
-            int count = source.getVisiblePositions(positions, 0, capturePadding);
-            count = RectFMergeBounding.mergeOverlapping(positions, count, positionsMerged);
-            noiseSuppressor.setupRenderNodes(positionsMerged, count);
-            if (noiseSuppressor.invalidateResultRenderNodes(capture, container.getWidth(), container.getHeight())) {
-                source.invalidateDisplayListForDrawables();
-                actionBar.invalidate();
-            }
-        }
+        this.glassListView = listView;
     }
 
     protected int getGlassActionBarOffset() {
@@ -1119,7 +993,7 @@ public abstract class NekoDelegateFragment extends BaseFragment implements Notif
     }
 
     private void animateCellChange(@NonNull ChatMessageCell messageCell) {
-        ChatMessageCell.TransitionParams params = messageCell.getTransitionParams();
+        org.telegram.ui.Cells.ChatMessageTransitionParams params = messageCell.getTransitionParams();
         if (!params.supportChangeAnimation()) {
             return;
         }
