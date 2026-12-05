@@ -365,7 +365,17 @@ dependencies {
     // add for emoji
     implementation 'com.jaredrummler:truetypeparser-light:1.0.0'
     // add for UnifiedPush
-    implementation 'org.unifiedpush.android:connector:3.3.4'
+    implementation('org.unifiedpush.android:connector:3.3.4') {
+        // unifiedpush wants the JVM artifact com.google.crypto.tink:tink:1.23.0, which
+        // duplicates tink-android's classes (pulled in by recaptcha via security-crypto).
+        // The unifiedpush code paths only use APIs present in tink-android 1.23.0, which also
+        // carries the integration.android classes security-crypto needs, so we align everything
+        // onto tink-android 1.23.0 instead of shipping both jars.
+        exclude group: 'com.google.crypto.tink', module: 'tink'
+    }
+    // Align tink-android (transitive via androidx.security:security-crypto, 1.5.0) with the
+    // unifiedpush tink version so D8 has no duplicate classes.
+    implementation 'com.google.crypto.tink:tink-android:1.23.0'
     // add for save deleted messages
     implementation 'androidx.room:room-runtime:2.8.4'
     annotationProcessor 'androidx.room:room-compiler:2.8.4'
