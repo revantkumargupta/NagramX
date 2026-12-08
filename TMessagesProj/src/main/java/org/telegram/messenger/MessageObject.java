@@ -2108,6 +2108,8 @@ public class MessageObject {
         updateMessageText(users, chats, sUsers, sChats);
         setType();
         if (generateLayout) {
+            // [NEWS-TRANSLATE] a post opened from News translated shows News's translation at once
+            MessagesController.getInstance(currentAccount).getTranslateController().applyNewsTranslation(messageOwner);
             updateTranslation(false);
         }
         measureInlineBotButtons();
@@ -3902,6 +3904,7 @@ public class MessageObject {
                 TextUtils.equals(translateController.getDialogTranslateTo(getDialogId()), messageOwner.translatedToLanguage)
             )
         ) {
+            if (messageOwner.translatedText != null && messageOwner.translatedText == translateController.newsTranslationText(messageOwner)) android.util.Log.d("NEWSTR", "show " + getDialogId() + "_" + getId() + " translated=" + translated + " type=" + type + " obj=" + System.identityHashCode(this));
             final boolean shouldKeepOriginalText = keepOriginal && !voiceTranscriptionOpen && messageOwner.translatedPoll == null;
             final String translatedDisplayText = translatedText != null ? MessageHelper.buildTranslatedDisplayText(messageOwner.message, translatedText, shouldKeepOriginalText) : null;
             if (translated && !summarized && (translatedDisplayText == null || TextUtils.equals(messageText, translatedDisplayText))) {

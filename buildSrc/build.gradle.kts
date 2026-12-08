@@ -12,9 +12,9 @@ gradlePlugin {
             id = "org.telegram.build-app-plugin"
             implementationClass = "org.telegram.plugin.TelegramBuildAppPlugin"
         }
-        register("testGenerator") {
-            id = "test-generator"
-            implementationClass = "com.example.TestGeneratorPlugin"
+        register("schemeTests") {
+            id = "org.telegram.scheme-tests"
+            implementationClass = "org.telegram.schemetests.SchemeTestsPlugin"
         }
     }
 }
@@ -24,7 +24,6 @@ repositories {
     mavenCentral()
     gradlePluginPortal()
 }
-
 tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {
     incremental = false
 }
