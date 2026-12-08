@@ -102,7 +102,7 @@ public abstract class BaseNekoSettingsActivity extends BaseFragment {
         fragmentView.setBackgroundColor(getThemedColor(Theme.key_windowBackgroundGray));
         SizeNotifierFrameLayout frameLayout = (SizeNotifierFrameLayout) fragmentView;
 
-        actionBar.setDrawBlurBackground(frameLayout);
+        actionBar.setDrawBlurBackground((canvas, y, rectTmp, blurScrimPaint) -> frameLayout.drawBlurRect(canvas, y, rectTmp, blurScrimPaint, true));
 
         listView = new BlurredRecyclerView(context);
         listView.addOnScrollListener(new RecyclerView.OnScrollListener() {

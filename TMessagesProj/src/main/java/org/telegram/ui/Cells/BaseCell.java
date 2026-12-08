@@ -22,11 +22,12 @@ import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 
 import org.telegram.messenger.FileLog;
-import org.telegram.ui.Components.SizeNotifierFrameLayout;
+
+import org.telegram.ui.Components.IViewWithInvalidateCallback;
 
 import tw.nekomimi.nekogram.NekoConfig;
 
-public abstract class BaseCell extends ViewGroup implements SizeNotifierFrameLayout.IViewWithInvalidateCallback {
+public abstract class BaseCell extends ViewGroup implements IViewWithInvalidateCallback {
 
     private final class CheckForTap implements Runnable {
         public void run() {
