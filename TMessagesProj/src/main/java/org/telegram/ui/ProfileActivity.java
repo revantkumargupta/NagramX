@@ -5422,7 +5422,7 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                                 null,
                                 BuildVars.DEBUG_VERSION ? "Clear Mini Apps Permissions and Files" : null,
                                 BuildVars.DEBUG_PRIVATE_VERSION ? "Clear all login tokens" : null,
-                                SharedConfig.canBlurChat() && Build.VERSION.SDK_INT >= 31 ? SharedConfig.useNewBlur ? getString(R.string.DebugMenuUseCpuBlur) : getString(R.string.DebugMenuUseNewGpuBlur) : null,
+                                null,
                                 SharedConfig.adaptableColorInBrowser ? getString(R.string.DebugMenuDisableAdaptableColorInBrowser) : getString(R.string.DebugMenuEnableAdaptableColorInBrowser),
                                 SharedConfig.debugVideoQualities ? getString(R.string.DebugMenuDisableVideoQualitiesDebug) : getString(R.string.DebugMenuEnableVideoQualitiesDebug),
                                 Build.VERSION.SDK_INT >= Build.VERSION_CODES.P ? getString(SharedConfig.useSystemBoldFont ? R.string.DebugMenuDontUseSystemBoldFont : R.string.DebugMenuUseSystemBoldFont) : null,
@@ -5705,8 +5705,6 @@ public class ProfileActivity extends BaseFragment implements NotificationCenter.
                                 SetupEmojiStatusSheet.clear();
                             } else if (which == 30) { // Clear all login tokens
                                 AuthTokensHelper.clearLogInTokens();
-                            } else if (which == 31) { // Back to cpu blur / use new gpu blur
-                                SharedConfig.toggleUseNewBlur();
                             } else if (which == 32) { // Adaptive browser colors
                                 SharedConfig.toggleBrowserAdaptableColors();
                             } else if (which == 33) { // Debug video qualities
