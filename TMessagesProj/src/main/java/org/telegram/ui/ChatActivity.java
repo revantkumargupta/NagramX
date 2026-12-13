@@ -30588,6 +30588,25 @@ public class ChatActivity extends BaseFragment implements
         }
         return chatMode == MODE_DEFAULT && !ChatObject.canWriteToChat(currentChat) && !ChatObject.isNotInChat(currentChat);
     }
+    /**
+     * Whether the user may write in this chat right now. Direct-message (mono-forum) admins with the
+     * manage-direct-messages right can answer a subscriber's message even though {@link ChatObject#canWriteToChat}
+     * returns false for the monoforum as a broadcast channel; the composer is only offered once a reply
+     * is actually pending, so the merged inbox does not grow a free-standing composer.
+     */
+    private boolean canWriteToCurrentChat() {
+        if (currentChat == null) {
+            return false;
+        }
+        if (ChatObject.canWriteToChat(currentChat)) {
+            return true;
+        }
+        return ChatObject.isMonoForum(currentChat)
+                && ChatObject.canManageMonoForum(currentAccount, currentChat)
+                && ChatObject.canSendMessages(currentChat)
+                && (replyingMessageObject != null || editingMessageObject != null);
+    }
+
     // hide bottom end
 
     public void updateBottomOverlay() {
@@ -30936,7 +30955,7 @@ public class ChatActivity extends BaseFragment implements
                 bottomChannelButtonsLayout.setVisibility(View.VISIBLE);
                 chatActivityEnterView.setVisibility(View.INVISIBLE);
             } else if (chatMode == MODE_PINNED ||
-                    currentChat != null && (!ChatObject.isMonoForum(currentChat) || !isSubscriberSuggestions) && ((ChatObject.isNotInChat(currentChat) && !UserObject.isBotForum(currentUser) || !ChatObject.canWriteToChat(currentChat)) && (currentChat.join_to_send || !isThreadChat() || ChatObject.isForum(currentChat)) || forumTopic != null && forumTopic.closed && !ChatObject.canManageTopic(currentAccount, currentChat, forumTopic) || shouldDisplaySwipeToLeftToReplyInForum()) ||
+                    currentChat != null && (!ChatObject.isMonoForum(currentChat) || !isSubscriberSuggestions) && ((ChatObject.isNotInChat(currentChat) && !UserObject.isBotForum(currentUser) || !canWriteToCurrentChat()) && (currentChat.join_to_send || !isThreadChat() || ChatObject.isForum(currentChat)) || forumTopic != null && forumTopic.closed && !ChatObject.canManageTopic(currentAccount, currentChat, forumTopic) || shouldDisplaySwipeToLeftToReplyInForum()) ||
                     currentUser != null && (UserObject.isDeleted(currentUser) || userBlocked || UserObject.isReplyUser(currentUser))) {
                 if (chatActivityEnterView.isEditingMessage()) {
                     chatActivityEnterView.setVisibility(View.VISIBLE);
