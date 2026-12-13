@@ -653,20 +653,28 @@ public class MessagesController extends BaseController implements NotificationCe
             boolean needRequest = true;
             try {
                 SQLiteCursor cursor;
+                long foundTopicId = topicId;
                 if (topicId != 0) {
                     cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT message_id FROM %s WHERE state = 1 AND dialog_id = %d AND topic_id = %d LIMIT 1", tableMentionsForTopics ,dialogId, topicId));
+                } else if (isMonoForum(dialogId)) {
+                    // a monoforum's unread reactions are tracked per topic; the inbox view itself is topicless,
+                    // so scan all topics of the monoforum
+                    cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT message_id, topic_id FROM %s WHERE state = 1 AND dialog_id = %d LIMIT 1", tableMentionsForTopics, dialogId));
                 } else {
                     cursor = getMessagesStorage().getDatabase().queryFinalized(String.format(Locale.US, "SELECT message_id FROM %s WHERE state = 1 AND dialog_id = %d LIMIT 1", tableMentionsForDialogs, dialogId));
                 }
                 int messageId = 0;
                 if (cursor.next()) {
                     messageId = cursor.intValue(0);
+                    if (topicId == 0 && isMonoForum(dialogId)) {
+                        foundTopicId = cursor.longValue(1);
+                    }
                     needRequest = false;
                 }
                 cursor.dispose();
                 if (messageId != 0) {
                     if (isReactions) {
-                        getMessagesStorage().markMessageReactionsAsRead(dialogId, topicId, messageId);
+                        getMessagesStorage().markMessageReactionsAsRead(dialogId, foundTopicId, messageId);
                     }
                     if (isVotes) {
                         getMessagesStorage().markMessagePollVotesAsRead(dialogId, topicId, messageId);

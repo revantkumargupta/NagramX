@@ -3672,11 +3672,24 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
 
             searchRunnable = () -> {
                 String searchTrimmed = searchString.trim().toLowerCase();
+                final boolean isMonoForum = getMessagesController().isMonoForum(-chatId);
                 ArrayList<TLRPC.TL_forumTopic> topics = new ArrayList<>();
                 for (int i = 0; i < forumTopics.size(); i++) {
-                    if (forumTopics.get(i).topic != null && forumTopics.get(i).topic.title.toLowerCase().contains(searchTrimmed)) {
-                        topics.add(forumTopics.get(i).topic);
-                        forumTopics.get(i).topic.searchQuery = searchTrimmed;
+                    TLRPC.TL_forumTopic topic = forumTopics.get(i).topic;
+                    if (topic == null) {
+                        continue;
+                    }
+                    final boolean matches;
+                    if (isMonoForum) {
+                        // mono-forum topics carry no title; the peer is the topic
+                        matches = getMessagesController().getPeerName(DialogObject.getPeerDialogId(topic.from_id))
+                                .toLowerCase().contains(searchTrimmed);
+                    } else {
+                        matches = topic.title != null && topic.title.toLowerCase().contains(searchTrimmed);
+                    }
+                    if (matches) {
+                        topics.add(topic);
+                        topic.searchQuery = searchTrimmed;
                     }
                 }
 
@@ -3791,12 +3804,24 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
             @Override
             public RecyclerView.ViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
                 View view;
+                final boolean isMonoForum = getMessagesController().isMonoForum(-chatId);
                 switch (viewType) {
                     case VIEW_TYPE_HEADER:
                         view = new GraySectionCell(parent.getContext());
                         break;
                     case VIEW_TYPE_TOPIC:
-                        view = new TopicSearchCell(parent.getContext());
+                        if (isMonoForum) {
+                            TopicDialogCell cell = new TopicDialogCell(null, parent.getContext(), false, true);
+                            cell.isMonoForumTopicDialog = true;
+                            cell.drawAvatar = true;
+                            cell.messagePaddingStart = 72;
+                            cell.chekBoxPaddingTop = 42;
+                            cell.heightDefault = 72;
+                            cell.heightThreeLines = 78;
+                            view = cell;
+                        } else {
+                            view = new TopicSearchCell(parent.getContext());
+                        }
                         break;
                     case VIEW_TYPE_MESSAGE:
                         view = new TopicDialogCell(null, parent.getContext(), false, true);
@@ -3824,21 +3849,49 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
                 }
                 if (getItemViewType(position) == VIEW_TYPE_TOPIC) {
                     TLRPC.TL_forumTopic topic = searchResultTopics.get(position - topicsStartRow);
-                    TopicSearchCell topicSearchCell = (TopicSearchCell) holder.itemView;
-                    topicSearchCell.setTopic(topic);
-                    topicSearchCell.drawDivider = position != topicsEndRow - 1;
+                    if (getMessagesController().isMonoForum(-chatId)) {
+                        TopicDialogCell dialogCell = (TopicDialogCell) holder.itemView;
+                        TLRPC.Message tlMessage = topic.topMessage;
+                        if (tlMessage != null) {
+                            MessageObject messageObject = new MessageObject(currentAccount, tlMessage, false, false);
+                            dialogCell.forumTopic = topic;
+                            dialogCell.setDialog(DialogObject.getPeerDialogId(topic.from_id), messageObject, tlMessage.date, false, false);
+                            dialogCell.isSavedDialogCell = true;
+                            dialogCell.drawDivider = position != topicsEndRow - 1;
+                        }
+                    } else {
+                        TopicSearchCell topicSearchCell = (TopicSearchCell) holder.itemView;
+                        topicSearchCell.setTopic(topic);
+                        topicSearchCell.drawDivider = position != topicsEndRow - 1;
+                    }
                 }
                 if (getItemViewType(position) == VIEW_TYPE_MESSAGE) {
                     MessageObject message = searchResultMessages.get(position - messagesStartRow);
                     TopicDialogCell dialogCell = (TopicDialogCell) holder.itemView;
                     dialogCell.drawDivider = position != messagesEndRow - 1;
-                    long topicId = MessageObject.getTopicId(currentAccount, message.messageOwner, true);
-                    if (topicId == 0) {
-                        topicId = 1;
+                    long topicId;
+                    if (getMessagesController().isMonoForum(-chatId)) {
+                        // monoforum topics are keyed by the peer of the topic (saved_peer_id), not by a topic id
+                        topicId = MessageObject.getMonoForumTopicId(message.messageOwner);
+                    } else {
+                        topicId = MessageObject.getTopicId(currentAccount, message.messageOwner, true);
+                        if (topicId == 0) {
+                            topicId = 1;
+                        }
                     }
                     TLRPC.TL_forumTopic topic = topicsController.findTopic(chatId, topicId);
                     if (topic == null) {
                         FileLog.d("cant find topic " + topicId);
+                    } else if (getMessagesController().isMonoForum(-chatId)) {
+                        dialogCell.isMonoForumTopicDialog = true;
+                        dialogCell.drawAvatar = true;
+                        dialogCell.forumTopic = topic;
+                        dialogCell.messagePaddingStart = 72;
+                        dialogCell.chekBoxPaddingTop = 42;
+                        dialogCell.heightDefault = 72;
+                        dialogCell.heightThreeLines = 78;
+                        dialogCell.setDialog(DialogObject.getPeerDialogId(topic.from_id), message, message.messageOwner.date, false, false);
+                        dialogCell.isSavedDialogCell = true;
                     } else {
                         dialogCell.setForumTopic(topic, message.getDialogId(), message, false, false);
                         dialogCell.setTopicIcon(topic);

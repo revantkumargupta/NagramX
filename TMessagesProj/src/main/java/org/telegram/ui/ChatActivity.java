@@ -5734,14 +5734,20 @@ public class ChatActivity extends BaseFragment implements
                     if (e != null && e.getAction() != MotionEvent.ACTION_CANCEL && Math.abs(getSlidingNonAnimationTranslationX(false)) >= AndroidUtilities.dp(50)) {
                         MessageObject message = getSlidingMessageObject();
                         final boolean allowReplyOnOpenTopic = canSendMessageToTopic(message);
-                        if (
+                        // In a direct-messages (mono-forum) inbox the channel's messages are the reason the
+                        // screen exists: swiping a message is how an admin replies inline to that subscriber,
+                        // not a reason to open the forward-picker.
+                        final boolean monoForumInlineReply = currentChat != null && ChatObject.isMonoForum(currentChat)
+                                && ChatObject.canManageMonoForum(currentAccount, currentChat)
+                                && message != null && MessageObject.getMonoForumTopicId(message.messageOwner) != 0;
+                        if (!monoForumInlineReply && (
                             bottomChannelButtonsLayout != null && bottomChannelButtonsLayout.getVisibility() == View.VISIBLE && !(bottomOverlayChatWaitsReply && allowReplyOnOpenTopic || message.wasJustSent) ||
                             currentChat != null && (
                                 ChatObject.isNotInChat(currentChat) && !isThreadChat() ||
                                 ChatObject.isChannel(currentChat) && !ChatObject.canPost(currentChat) && !currentChat.megagroup ||
                                 !ChatObject.canSendMessages(currentChat)
                             )
-                        ) {
+                        )) {
                             if (message.getGroupId() != 0) {
                                 MessageObject.GroupedMessages group = getGroup(message.getGroupId());
                                 if (group != null && group.captionMessage != null) {
@@ -12345,6 +12351,20 @@ public class ChatActivity extends BaseFragment implements
 
     private void updateReactionsMentionButton(boolean animated) {
         if (getParentActivity() == null) {
+            return;
+        }
+        if (ChatObject.isMonoForum(currentChat) && getTopicId() == 0) {
+            // the direct-messages inbox shows every subscriber's thread in one list; unread reactions
+            // are stored per topic there and the dialog-level counter stays 0, so aggregate from the table
+            getMessagesStorage().getUnreadReactionsCount(dialog_id, count -> {
+                if (getParentActivity() == null) {
+                    return;
+                }
+                reactionsMentionCount = count;
+                boolean visible = reactionsMentionCount > 0 && (chatMode == 0 || chatMode == MODE_SUGGESTIONS);
+                sideControlsButtonsLayout.showButton(ChatActivitySideControlsButtonsLayout.BUTTON_REACTIONS, visible, animated);
+                sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_REACTIONS, reactionsMentionCount, animated);
+            });
             return;
         }
         reactionsMentionCount = ReactionFilter.markHiddenUnreadReactionsAsRead(getMessagesController(), currentAccount, dialog_id, getTopicId(), messages, reactionsMentionCount);

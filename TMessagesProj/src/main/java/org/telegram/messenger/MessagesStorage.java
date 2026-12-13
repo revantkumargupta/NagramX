@@ -2625,6 +2625,23 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    public void getUnreadReactionsCount(long dialogId, java.util.function.Consumer<Integer> callback) {
+        storageQueue.postRunnable(() -> {
+            int count = 0;
+            try {
+                SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT COUNT(*) FROM reaction_mentions_topics WHERE state = 1 AND dialog_id = %d", dialogId));
+                if (cursor.next()) {
+                    count = cursor.intValue(0);
+                }
+                cursor.dispose();
+            } catch (SQLiteException e) {
+                e.printStackTrace();
+            }
+            final int result = count;
+            AndroidUtilities.runOnUIThread(() -> callback.accept(result));
+        });
+    }
+
     public void loadTopics(long dialogId, Consumer<ArrayList<TLRPC.TL_forumTopic>> callback) {
         storageQueue.postRunnable(() -> {
             ArrayList<TLRPC.TL_forumTopic> topics = null;

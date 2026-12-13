@@ -764,7 +764,8 @@ public class ProxyListActivity extends BaseFragment implements NotificationCente
                 continue;
             }
             proxyInfo.checking = true;
-            ConnectionsManager.getInstance(currentAccount).checkProxy(proxyInfo.settings, time -> AndroidUtilities.runOnUIThread(() -> {
+            try {
+                ConnectionsManager.getInstance(currentAccount).checkProxy(proxyInfo.settings, time -> AndroidUtilities.runOnUIThread(() -> {
                 proxyInfo.availableCheckTime = SystemClock.elapsedRealtime();
                 proxyInfo.checking = false;
                 if (time == -1) {
@@ -776,6 +777,13 @@ public class ProxyListActivity extends BaseFragment implements NotificationCente
                 }
                 NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxyCheckDone, proxyInfo);
             }));
+            } catch (Throwable t) {
+                // a misbehaving proxy must never take the app down with it
+                FileLog.e(t);
+                proxyInfo.checking = false;
+                proxyInfo.available = false;
+                proxyInfo.availableCheckTime = SystemClock.elapsedRealtime();
+            }
         }
     }
 
