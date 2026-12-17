@@ -2625,11 +2625,27 @@ public class MessagesStorage extends BaseController {
         });
     }
 
+    public void clearAllTopicReactions(long dialogId) {
+        storageQueue.postRunnable(() -> {
+            try {
+                database.executeFast("UPDATE reaction_mentions_topics SET state = 0 WHERE dialog_id = " + dialogId).stepThis().dispose();
+                database.executeFast("UPDATE topics SET unread_reactions = 0 WHERE did = " + dialogId).stepThis().dispose();
+            } catch (SQLiteException e) {
+                checkSQLException(e);
+            }
+        });
+    }
+
     public void getUnreadReactionsCount(long dialogId, java.util.function.Consumer<Integer> callback) {
         storageQueue.postRunnable(() -> {
             int count = 0;
             try {
-                SQLiteCursor cursor = database.queryFinalized(String.format(Locale.US, "SELECT COUNT(*) FROM reaction_mentions_topics WHERE state = 1 AND dialog_id = %d", dialogId));
+                // Topic summaries can arrive before their messages. Count each subscriber once.
+                SQLiteCursor cursor = database.queryFinalized(
+                        "SELECT COALESCE(SUM(unread), 0) FROM (SELECT topic_id, MAX(n) AS unread FROM (" +
+                        "SELECT topic_id, unread_reactions AS n FROM topics WHERE did = ? AND unread_reactions > 0 " +
+                        "UNION ALL SELECT topic_id, COUNT(*) AS n FROM reaction_mentions_topics " +
+                        "WHERE dialog_id = ? AND state = 1 GROUP BY topic_id) GROUP BY topic_id)", dialogId, dialogId);
                 if (cursor.next()) {
                     count = cursor.intValue(0);
                 }
@@ -20057,7 +20073,7 @@ public class MessagesStorage extends BaseController {
                     state.step();
                     state.dispose();
                     state = null;
-                    cursor = database.queryFinalized(String.format(Locale.US, "SELECT data FROM messages_topics WHERE uid = %d AND mid = %d", dialogId, messageId));
+                    cursor = database.queryFinalized(String.format(Locale.US, "SELECT data FROM messages_topics WHERE uid = %d AND mid = %d AND topic_id = %d", dialogId, messageId, topicId));
                 }
                 TLRPC.Message message = null;
                 if (updateReactions && cursor.next()) {
@@ -20082,7 +20098,7 @@ public class MessagesStorage extends BaseController {
                     if (!isTopic) {
                         state = getMessagesStorage().getDatabase().executeFast(String.format(Locale.US, "UPDATE messages_v2 SET data = ? WHERE uid = %d AND mid = %d", dialogId, messageId));
                     } else {
-                        state = getMessagesStorage().getDatabase().executeFast(String.format(Locale.US, "UPDATE messages_topics SET data = ? WHERE uid = %d AND mid = %d", dialogId, messageId));
+                        state = getMessagesStorage().getDatabase().executeFast(String.format(Locale.US, "UPDATE messages_topics SET data = ? WHERE uid = %d AND mid = %d AND topic_id = %d", dialogId, messageId, topicId));
                     }
                     try {
                         MessageObject.normalizeFlags(message);

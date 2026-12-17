@@ -9588,6 +9588,8 @@ public class ChatActivity extends BaseFragment implements
                 pollVotesMentionCount = dialog.unread_poll_votes_count;
                 updateReactionsMentionButton(false);
                 updatePollVotesMentionButton(false);
+            } else if (isMergedDirectInbox()) {
+                updateReactionsMentionButton(false);
             }
         }
 
@@ -12349,25 +12351,49 @@ public class ChatActivity extends BaseFragment implements
         }
     }
 
+    private boolean isMergedDirectInbox() {
+        return getTopicId() == 0 && getMessagesController().isMonoForumWithManageRights(dialog_id);
+    }
+
+    private void readVisibleReaction(MessageObject message) {
+        reactionsMentionCount--;
+        boolean merged = isMergedDirectInbox();
+        long topicId = merged ? message.getMonoForumTopicId() : getTopicId();
+        getMessagesStorage().markMessageReactionsAsRead(dialog_id, topicId, message.getId());
+        if (merged) {
+            // The aggregate can still be loading. Only acknowledge the subscriber we saw.
+            if (topicId != 0) {
+                int remaining = getMessagesController().getTopicsController().updateReactionsUnread(dialog_id, topicId, -1, true);
+                if (remaining == 0) {
+                    getMessagesController().markReactionsAsRead(dialog_id, topicId);
+                } else if (remaining > 0) {
+                    getMessagesStorage().updateUnreadReactionsCount(dialog_id, topicId, remaining);
+                }
+            }
+        } else if (reactionsMentionCount <= 0) {
+            getMessagesController().markReactionsAsRead(dialog_id, topicId);
+        }
+    }
+
     private void updateReactionsMentionButton(boolean animated) {
         if (getParentActivity() == null) {
             return;
         }
-        if (ChatObject.isMonoForum(currentChat) && getTopicId() == 0) {
-            // the direct-messages inbox shows every subscriber's thread in one list; unread reactions
-            // are stored per topic there and the dialog-level counter stays 0, so aggregate from the table
+        if (isMergedDirectInbox()) {
             getMessagesStorage().getUnreadReactionsCount(dialog_id, count -> {
-                if (getParentActivity() == null) {
+                if (getParentActivity() == null || !isMergedDirectInbox()) {
                     return;
                 }
                 reactionsMentionCount = count;
-                boolean visible = reactionsMentionCount > 0 && (chatMode == 0 || chatMode == MODE_SUGGESTIONS);
-                sideControlsButtonsLayout.showButton(ChatActivitySideControlsButtonsLayout.BUTTON_REACTIONS, visible, animated);
-                sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_REACTIONS, reactionsMentionCount, animated);
+                showReactionsMentionButton(animated);
             });
             return;
         }
         reactionsMentionCount = ReactionFilter.markHiddenUnreadReactionsAsRead(getMessagesController(), currentAccount, dialog_id, getTopicId(), messages, reactionsMentionCount);
+        showReactionsMentionButton(animated);
+    }
+
+    private void showReactionsMentionButton(boolean animated) {
         boolean visible = reactionsMentionCount > 0 && (chatMode == 0 || chatMode == MODE_SUGGESTIONS);
         sideControlsButtonsLayout.showButton(ChatActivitySideControlsButtonsLayout.BUTTON_REACTIONS, visible, animated);
         sideControlsButtonsLayout.setButtonCount(ChatActivitySideControlsButtonsLayout.BUTTON_REACTIONS, reactionsMentionCount, animated);
@@ -17918,11 +17944,7 @@ public class ChatActivity extends BaseFragment implements
                     updateReactionsMentionButton(true);
                 }
                 if (messageObject != null && fragmentOpened && openAnimationEnded && (chatListItemAnimator == null || !chatListItemAnimator.isRunning()) && messageCell.checkUnreadReactions(clipTop, chatListView.getMeasuredHeight() - blurredViewBottomOffset)) {
-                    reactionsMentionCount--;
-                    getMessagesStorage().markMessageReactionsAsRead(getDialogId(), getTopicId(), messageObject.getId());
-                    if (reactionsMentionCount <= 0) {
-                        getMessagesController().markReactionsAsRead(dialog_id, getTopicId());
-                    }
+                    readVisibleReaction(messageObject);
                     if (reactionsMentionCount >= 0) {
                         TLRPC.MessagePeerReaction reaction = messageCell.getMessageObject().getRandomUnreadReaction();
                         if (reaction != null) {
@@ -17955,11 +17977,7 @@ public class ChatActivity extends BaseFragment implements
                     updateReactionsMentionButton(true);
                 }
                 if (messageObject != null && fragmentOpened && openAnimationEnded && (chatListItemAnimator == null || !chatListItemAnimator.isRunning()) && cell.checkUnreadReactions(clipTop, chatListView.getMeasuredHeight() - blurredViewBottomOffset)) {
-                    reactionsMentionCount--;
-                    getMessagesStorage().markMessageReactionsAsRead(getDialogId(), getTopicId(), messageObject.getId());
-                    if (reactionsMentionCount <= 0) {
-                        getMessagesController().markReactionsAsRead(dialog_id, getTopicId());
-                    }
+                    readVisibleReaction(messageObject);
                     if (reactionsMentionCount >= 0) {
                         TLRPC.MessagePeerReaction reaction = cell.getMessageObject().getRandomUnreadReaction();
                         if (reaction != null) {
@@ -26798,27 +26816,39 @@ public class ChatActivity extends BaseFragment implements
             long dialogId = (long) args[0];
             long topicId = (long) args[1];
             if (dialogId == dialog_id && ((!isTopic && (!ChatObject.isMonoForum(currentChat) || getTopicId() == 0)) || topicId == getTopicId())) {
-                reactionsMentionCount = (int) args[2];
-                ArrayList<Integer> messages = null;
-                if (args[2] != null) {
-                    messages = (ArrayList<Integer>) args[3];
+                // A notification carries one topic's count, never the merged inbox total.
+                boolean merged = isMergedDirectInbox();
+                if (merged && topicId == 0) {
+                    updateReactionsMentionButton(true);
+                    return;
                 }
+                final int unread = (int) args[2];
+                int remaining = unread;
+                ArrayList<Integer> messages = (ArrayList<Integer>) args[3];
                 if (messages != null) {
                     for (int i = 0; i < messages.size(); i++) {
                         int messageId = messages.get(i);
                         BaseCell cell = findMessageCell(messageId, true);
-                        if (cell != null && reactionsMentionCount > 0) {
-                            reactionsMentionCount--;
-                            getMessagesStorage().markMessageReactionsAsRead(getDialogId(), getTopicId(), messageId);
-                            AndroidUtilities.runOnUIThread(() -> {
+                        if (cell != null && remaining > 0) {
+                            remaining--;
+                            getMessagesStorage().markMessageReactionsAsRead(dialogId, merged ? topicId : getTopicId(), messageId);
+                            if (merged) {
+                                // Remove the visible cell's unread flag before the next layout pass.
                                 playReactionAnimation(messageId);
-                            }, 200);
+                            } else {
+                                AndroidUtilities.runOnUIThread(() -> playReactionAnimation(messageId), 200);
+                            }
                         }
                     }
                 }
-                if (reactionsMentionCount <= 0) {
-                    reactionsMentionCount = 0;
-                    getMessagesController().markReactionsAsRead(dialogId, getTopicId());
+                if (!merged) {
+                    reactionsMentionCount = Math.max(0, remaining);
+                } else if (remaining > 0 && remaining != unread) {
+                    getMessagesController().getTopicsController().updateReactionsUnread(dialogId, topicId, remaining, false);
+                    getMessagesStorage().updateUnreadReactionsCount(dialogId, topicId, remaining);
+                }
+                if (remaining <= 0 && (!merged || unread > 0)) {
+                    getMessagesController().markReactionsAsRead(dialogId, merged ? topicId : getTopicId());
                 }
                 updateReactionsMentionButton(true);
             }
@@ -26829,6 +26859,9 @@ public class ChatActivity extends BaseFragment implements
             }
         } else if (id == NotificationCenter.topicsDidLoaded) {
             if (getMessagesController().isMonoForumWithManageRights(dialog_id)) {
+                if (getTopicId() == 0 && sideControlsButtonsLayout != null && args.length > 0 && args[0] instanceof Long && (long) args[0] == -dialog_id) {
+                    updateReactionsMentionButton(true);
+                }
                 if (avatarContainer != null) {
                     avatarContainer.updateSubtitle();
                 }
@@ -51680,7 +51713,15 @@ public class ChatActivity extends BaseFragment implements
             loadLastUnreadMention();
         } else if (buttonId == ChatActivitySideControlsButtonsLayout.BUTTON_REACTIONS) {
             wasManualScroll = true;
-            getMessagesController().getNextReactionMention(dialog_id, getTopicId(), reactionsMentionCount, (messageId) -> {
+            long requestedTopic = getTopicId();
+            getMessagesController().getNextReactionMention(dialog_id, requestedTopic, reactionsMentionCount, (messageId) -> {
+                if (getParentActivity() == null || requestedTopic != getTopicId()) {
+                    return;
+                }
+                if (messageId == 0 && isMergedDirectInbox()) {
+                    updateReactionsMentionButton(true);
+                    return;
+                }
                 if (messageId == 0) {
                     reactionsMentionCount = 0;
                     updateReactionsMentionButton(true);
@@ -51805,8 +51846,8 @@ public class ChatActivity extends BaseFragment implements
                     messages.get(i).markReactionsAsRead();
                 }
                 reactionsMentionCount = 0;
-                updateReactionsMentionButton(true);
                 getMessagesController().markReactionsAsRead(dialog_id, getTopicId());
+                updateReactionsMentionButton(true);
                 if (scrimPopupWindow != null) {
                     scrimPopupWindow.dismiss();
                 }
