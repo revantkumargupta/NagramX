@@ -3463,7 +3463,7 @@ std::string base64UrlDecode(std::string base64) {
         size_t left = std::min(base64.size() - i, static_cast<size_t>(4));
         int c = 0;
         for (size_t t = 0; t < left; t++) {
-            auto value = url_char_to_value[base64.c_str()[i++]];
+            auto value = url_char_to_value[static_cast<unsigned char>(base64[i++])];
             if (value == 64) {
                 return "";
             }
@@ -4128,13 +4128,15 @@ int64_t ConnectionsManager::checkProxy(std::string address, uint16_t port, std::
     proxyCheckInfo->password = password;
     proxyCheckInfo->secret = decodeSecret(secret);
     proxyCheckInfo->onRequestTime = requestTimeFunc;
-    proxyCheckInfo->pingId = ++lastPingProxyId;
+    const int64_t pingId = ++lastPingProxyId;
+    proxyCheckInfo->pingId = pingId;
     proxyCheckInfo->instanceNum = instanceNum;
     proxyCheckInfo->ptr1 = ptr1;
 
     scheduleCheckProxyInternal(proxyCheckInfo);
 
-    return proxyCheckInfo->pingId;
+    // The network thread may already have completed and deleted the check.
+    return pingId;
 }
 
 void ConnectionsManager::scheduleCheckProxyInternal(ProxyCheckInfo *proxyCheckInfo) {
@@ -4169,6 +4171,11 @@ void ConnectionsManager::checkProxyInternal(ProxyCheckInfo *proxyCheckInfo) {
     } else {
         auto connectionType = (ConnectionType) (ConnectionTypeProxy | (freeConnectionNum << 16));
         Datacenter *datacenter = getDatacenterWithId(DEFAULT_DATACENTER_ID);
+        if (datacenter == nullptr) {
+            proxyCheckInfo->onRequestTime(-1);
+            delete proxyCheckInfo;
+            return;
+        }
         Connection *connection = datacenter->getProxyConnection((uint8_t) freeConnectionNum, true, false);
         if (connection != nullptr) {
             if (proxyCheckInfo->address != "ping.neko") connection->setOverrideProxy(proxyCheckInfo->address, proxyCheckInfo->port, proxyCheckInfo->username, proxyCheckInfo->password, proxyCheckInfo->secret);

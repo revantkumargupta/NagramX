@@ -240,7 +240,7 @@ private:
     std::string proxyAddress = "";
     std::string proxySecret = "";
     uint16_t proxyPort = 1080;
-    int32_t lastPingProxyId = 2000000;
+    std::atomic<int64_t> lastPingProxyId{2000000};
     std::vector<std::unique_ptr<ProxyCheckInfo>> proxyCheckQueue;
     std::vector<std::unique_ptr<ProxyCheckInfo>> proxyActiveChecks;
 

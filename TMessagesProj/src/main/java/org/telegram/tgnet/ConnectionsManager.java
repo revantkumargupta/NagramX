@@ -813,6 +813,9 @@ public class ConnectionsManager extends BaseController {
 
     public long checkProxy(ProxySettings settings, RequestTimeDelegate requestTimeDelegate) {
         if (settings == null || !settings.isValid()) {
+            if (requestTimeDelegate != null) {
+                requestTimeDelegate.run(-1);
+            }
             return 0;
         }
         if (settings.getType() == ProxySettings.Type.WEB) {
@@ -824,6 +827,9 @@ public class ConnectionsManager extends BaseController {
             return native_checkProxy(currentAccount, settings.getAddress(), settings.getPort(), settings.getUser(), settings.getPassword(), settings.getSecret(), requestTimeDelegate);
         } catch (Throwable t) {
             FileLog.e(t);
+            if (requestTimeDelegate != null) {
+                requestTimeDelegate.run(-1);
+            }
             return 0;
         }
     }
