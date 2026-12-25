@@ -3891,6 +3891,26 @@ public class MediaDataController extends BaseController {
         return reqId != 0;
     }
 
+    public void cancelChatSearch(int guid) {
+        if (lastGuid != guid) {
+            return;
+        }
+        // A response may already be queued on the UI thread.
+        lastReqId++;
+        if (reqId != 0) {
+            getConnectionsManager().cancelRequest(reqId, true);
+            reqId = 0;
+        }
+        loadingMoreSearchMessages = false;
+        lastSearchQuery = null;
+        lastReturnedNum = 0;
+        messagesSearchEndReached[0] = messagesSearchEndReached[1] = true;
+        messagesSearchCount[0] = messagesSearchCount[1] = messagesLocalSearchCount = 0;
+        searchServerResultMessagesMap[0].clear();
+        searchServerResultMessagesMap[1].clear();
+        clearFoundMessageObjects();
+    }
+
     public void searchMessagesInChat(String query, long dialogId, long mergeDialogId, int guid, int direction, long replyMessageId, boolean internal, TLRPC.User user, TLRPC.Chat chat, boolean jumpToMessage, ReactionsLayoutInBubble.VisibleReaction reaction, TLRPC.MessagesFilter filter) {
         int max_id = 0;
         long queryWithDialog = dialogId;
@@ -3954,10 +3974,11 @@ public class MediaDataController extends BaseController {
                 return;
             }
         } else if (firstQuery) {
+            lastReturnedNum = 0;
             messagesSearchEndReached[0] = messagesSearchEndReached[1] = false;
             messagesSearchCount[0] = messagesSearchCount[1] = 0;
-            searchResultMessages.clear();
-            searchLocalResultMessages.clear();
+            messagesLocalSearchCount = 0;
+            clearFoundMessageObjects();
             searchServerResultMessagesMap[0].clear();
             searchServerResultMessagesMap[1].clear();
             getNotificationCenter().postNotificationName(NotificationCenter.chatSearchResultsLoading, guid);
@@ -4090,8 +4111,9 @@ public class MediaDataController extends BaseController {
         reqId = getConnectionsManager().sendRequest(req, (response, error) -> {
             ArrayList<MessageObject> messageObjects = new ArrayList<>();
 
-            if (error == null) {
-                TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
+            if (response instanceof TLRPC.messages_Messages res) {
+                res.messages.removeIf(message -> message instanceof TLRPC.TL_messageEmpty ||
+                        message.action instanceof TLRPC.TL_messageActionHistoryClear);
                 int N = Math.min(res.messages.size(), req.limit - 1);
                 for (int a = 0; a < N; a++) {
                     TLRPC.Message message = res.messages.get(a);
@@ -4109,15 +4131,16 @@ public class MediaDataController extends BaseController {
                     if (!jumpToMessage) {
                         loadingMoreSearchMessages = false;
                     }
-                    if (response != null) {
-                        TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
-                        for (int a = 0; a < res.messages.size(); a++) {
-                            TLRPC.Message message = res.messages.get(a);
-                            if (message instanceof TLRPC.TL_messageEmpty || message.action instanceof TLRPC.TL_messageActionHistoryClear) {
-                                res.messages.remove(a);
-                                a--;
-                            }
+                    if (response == null && getMessagesController().isMonoForum(dialogId)) {
+                        loadingMoreSearchMessages = false;
+                        messagesSearchEndReached[0] = messagesSearchEndReached[1] = true;
+                        if (lastReturnedNum >= searchResultMessages.size()) {
+                            lastReturnedNum = Math.max(0, searchResultMessages.size() - 1);
                         }
+                        getNotificationCenter().postNotificationName(NotificationCenter.chatSearchResultsAvailable,
+                                guid, 0, getMask(), dialogId, lastReturnedNum, getSearchCount(), jumpToMessage, error);
+                    } else if (response != null) {
+                        TLRPC.messages_Messages res = (TLRPC.messages_Messages) response;
                         getMessagesStorage().putUsersAndChats(res.users, res.chats, true, true);
                         getMessagesController().putUsers(res.users, false);
                         getMessagesController().putChats(res.chats, false);

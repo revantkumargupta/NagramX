@@ -40,7 +40,6 @@ import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesController;
 import org.telegram.messenger.NotificationCenter;
 import org.telegram.messenger.R;
-import org.telegram.messenger.UserConfig;
 import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.TLRPC;
 import org.telegram.ui.ActionBar.BaseFragment;
@@ -74,7 +73,7 @@ public class MessagesSearchAdapter extends RecyclerListView.SelectionAdapter imp
     public int loadedCount;
     public int flickerCount;
 
-    private int currentAccount = UserConfig.selectedAccount;
+    private final int currentAccount;
     private final Theme.ResourcesProvider resourcesProvider;
     private int searchType;
 
@@ -84,6 +83,7 @@ public class MessagesSearchAdapter extends RecyclerListView.SelectionAdapter imp
         this.resourcesProvider = resourcesProvider;
         mContext = context;
         this.fragment = fragment;
+        this.currentAccount = fragment.getCurrentAccount();
         this.searchType = searchType;
         this.isSavedMessages = isSavedMessages;
     }
@@ -235,6 +235,7 @@ public class MessagesSearchAdapter extends RecyclerListView.SelectionAdapter imp
         if (holder.getItemViewType() == 0) {
             DialogCell cell = (DialogCell) holder.itemView;
             cell.useSeparator = true;
+            cell.isMonoForumTopicDialog = false;
             cell.useFromUserAsAvatar = !isSavedMessages;
             MessageObject messageObject = (MessageObject) getItem(position);
             int date;
@@ -253,6 +254,11 @@ public class MessagesSearchAdapter extends RecyclerListView.SelectionAdapter imp
                 } else {
                     date = messageObject.messageOwner.date;
                 }
+            } else if (messageObject.getMonoForumTopicId() != 0 && MessagesController.getInstance(currentAccount).isMonoForumWithManageRights(did)) {
+                // The same subscriber owns both incoming messages and the channel's replies.
+                did = messageObject.getMonoForumTopicId();
+                cell.isMonoForumTopicDialog = true;
+                cell.useFromUserAsAvatar = false;
             } else {
                 if (messageObject.isOutOwner() || ChatObject.isMonoForum(currentAccount, did)) {
                     did = messageObject.getFromChatId();

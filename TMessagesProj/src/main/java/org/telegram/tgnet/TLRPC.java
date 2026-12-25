@@ -53037,7 +53037,7 @@ public class TLRPC {
             stream.writeInt32(constructor);
             flags = setFlag(flags, FLAG_0, from_id != null);
             flags = setFlag(flags, FLAG_2, saved_peer_id != null);
-            flags = setFlag(flags, FLAG_3, saved_reaction != null);
+            flags = setFlag(flags, FLAG_3, saved_reaction != null && !saved_reaction.isEmpty());
             stream.writeInt32(flags);
             peer.serializeToStream(stream);
             stream.writeString(q);

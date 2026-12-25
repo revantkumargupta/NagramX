@@ -121,6 +121,15 @@ public class ActionBarMenuItem extends FrameLayout {
     }
 
     public static class ActionBarMenuItemSearchListener {
+        public static boolean isSearchAction(int actionId, KeyEvent event) {
+            // Software keyboards can submit the editor action without a key event.
+            if (event == null) {
+                return actionId == EditorInfo.IME_ACTION_SEARCH;
+            }
+            return event.getAction() == KeyEvent.ACTION_UP && event.getKeyCode() == KeyEvent.KEYCODE_SEARCH ||
+                    event.getAction() == KeyEvent.ACTION_DOWN && event.getKeyCode() == KeyEvent.KEYCODE_ENTER && event.getRepeatCount() == 0;
+        }
+
         public void onPreToggleSearch() {}
 
         public void onSearchExpand() {
@@ -1797,11 +1806,12 @@ public class ActionBarMenuItem extends FrameLayout {
                 });
             }
             searchField.setOnEditorActionListener((v, actionId, event) -> {
-                if (event != null && (event.getAction() == KeyEvent.ACTION_UP && event.getKeyCode() == KeyEvent.KEYCODE_SEARCH || event.getAction() == KeyEvent.ACTION_DOWN && event.getKeyCode() == KeyEvent.KEYCODE_ENTER)) {
+                if (ActionBarMenuItemSearchListener.isSearchAction(actionId, event)) {
                     AndroidUtilities.hideKeyboard(searchField);
                     if (listener != null) {
                         listener.onSearchPressed(searchField);
                     }
+                    return true;
                 }
                 return false;
             });

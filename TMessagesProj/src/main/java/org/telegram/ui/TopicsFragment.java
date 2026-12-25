@@ -145,6 +145,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 
 import tw.nekomimi.nekogram.BackButtonMenuRecent;
@@ -811,11 +812,12 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
                     animateToSearchView(true);
                     searchContainer.setSearchString("");
                     searchContainer.setAlpha(0);
-                    searchContainer.emptyView.showProgress(true, false);
+                    searchContainer.emptyView.showProgress(false, false);
                 }
 
                 @Override
                 public void onSearchCollapse() {
+                    searchContainer.cancelSearch();
                     animateToSearchView(false);
                 }
 
@@ -2710,6 +2712,9 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
 
     @Override
     public void onFragmentDestroy() {
+        if (searchContainer != null) {
+            searchContainer.cancelSearch();
+        }
         notificationsLocker.unlock();
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.storiesUpdated);
         NotificationCenter.getInstance(currentAccount).removeObserver(this, NotificationCenter.chatWasBoostedByUser);
@@ -2819,6 +2824,9 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
             Long chatId = (Long) args[0];
             if (this.chatId == chatId) {
                 updateTopicsList(false, true);
+                if (searching && searchContainer != null && getMessagesController().isMonoForum(-chatId)) {
+                    searchContainer.filterTopics();
+                }
                 if (args.length > 1 && (Boolean) args[1]) {
                     checkForLoadMore();
                 }
@@ -3368,7 +3376,7 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
         LinearLayoutManager layoutManager;
         SearchAdapter searchAdapter;
         Runnable searchRunnable;
-        String searchString = "empty";
+        String searchString = "";
 
         ArrayList<TLRPC.TL_forumTopic> searchResultTopics = new ArrayList<>();
         ArrayList<MessageObject> searchResultMessages = new ArrayList<>();
@@ -3383,13 +3391,14 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
 
         int rowCount;
 
-        boolean isLoading;
+        int searchGeneration;
+        int messageRequestId;
+        int nextOffsetId;
         boolean canLoadMore;
 
         FlickerLoadingView flickerLoadingView;
         StickerEmptyView emptyView;
         RecyclerItemsEnterAnimator itemsEnterAnimator;
-        boolean messagesIsLoading;
         private int keyboardSize;
         private ViewPagerAdapter viewPagerAdapter;
         SearchViewPager.ChatPreviewDelegate chatPreviewDelegate;
@@ -3423,12 +3432,15 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
             recyclerView.setAdapter(searchAdapter = new SearchAdapter());
             recyclerView.setLayoutManager(layoutManager = new LinearLayoutManager(context));
             recyclerView.setOnItemClickListener((view, position) -> {
-                if (view instanceof TopicSearchCell) {
+                if (getMessagesController().isMonoForum(-chatId) && position >= messagesStartRow && position < messagesEndRow) {
+                    goToMessage(searchResultMessages.get(position - messagesStartRow));
+                } else if (view instanceof TopicSearchCell) {
                     TopicSearchCell cell = (TopicSearchCell) view;
                     ForumUtilities.openTopic(TopicsFragment.this, chatId, cell.getTopic(), 0);
                 } else if (view instanceof TopicDialogCell) {
                     TopicDialogCell cell = (TopicDialogCell) view;
-                    ForumUtilities.openTopic(TopicsFragment.this, chatId, cell.forumTopic, cell.getMessageId());
+                    int messageId = position >= topicsStartRow && position < topicsEndRow ? 0 : cell.getMessageId();
+                    ForumUtilities.openTopic(TopicsFragment.this, chatId, cell.forumTopic, messageId);
                 }
             });
             recyclerView.setOnScrollListener(new RecyclerView.OnScrollListener() {
@@ -3560,6 +3572,20 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
 
         @Override
         public void goToMessage(MessageObject messageObject) {
+            if (getMessagesController().isMonoForumWithManageRights(-chatId)) {
+                long peerId = messageObject.getMonoForumTopicId();
+                TLRPC.TL_forumTopic topic = peerId == 0 ? null : topicsController.findTopic(chatId, peerId);
+                if (topic != null && DialogObject.getPeerDialogId(topic.from_id) == peerId) {
+                    ForumUtilities.openTopic(TopicsFragment.this, chatId, topic, messageObject.getId());
+                } else {
+                    // Message search can find a subscriber before their topic page has loaded.
+                    ChatActivity chat = ChatActivity.of(-chatId, messageObject.getId());
+                    chat.setSavedDialog(peerId);
+                    chat.highlightMessageId = messageObject.getId();
+                    TopicsFragment.this.presentFragment(chat);
+                }
+                return;
+            }
             Bundle args = new Bundle();
             long dialogId = messageObject.getDialogId();
             if (DialogObject.isEncryptedDialog(dialogId)) {
@@ -3638,133 +3664,119 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
             }
         }
 
-        private void searchMessages(String searchString) {
+        private void cancelSearch() {
+            searchGeneration++;
             if (searchRunnable != null) {
                 AndroidUtilities.cancelRunOnUIThread(searchRunnable);
                 searchRunnable = null;
             }
-
-//            AndroidUtilities.updateViewVisibilityAnimated(TopicsFragment.this.searchContainer, !TextUtils.isEmpty(searchString), 1f, true);
-
-            messagesIsLoading = false;
+            if (messageRequestId != 0) {
+                getConnectionsManager().cancelRequest(messageRequestId, true);
+                messageRequestId = 0;
+            }
             canLoadMore = false;
+        }
+
+        private void searchMessages(String query) {
+            cancelSearch();
+            nextOffsetId = 0;
             searchResultTopics.clear();
             searchResultMessages.clear();
-            updateRows();
-            if (TextUtils.isEmpty(searchString)) {
-                isLoading = false;
-                searchResultTopics.clear();
-                for (int i = 0; i < forumTopics.size(); i++) {
-                    if (forumTopics.get(i).topic != null) {
-                        searchResultTopics.add(forumTopics.get(i).topic);
-                        forumTopics.get(i).topic.searchQuery = null;
-                    }
-                }
-                updateRows();
-                // emptyView.showProgress(true, true);
+            emptyView.title.setText(getString(R.string.NoResult));
+            if (TextUtils.isEmpty(query)) {
+                filterTopics();
+                emptyView.showProgress(false, false);
                 return;
-            } else {
-                updateRows();
             }
-
-            isLoading = true;
-            emptyView.showProgress(isLoading, true);
-
+            updateRows();
+            emptyView.showProgress(true, true);
             searchRunnable = () -> {
-                String searchTrimmed = searchString.trim().toLowerCase();
-                final boolean isMonoForum = getMessagesController().isMonoForum(-chatId);
-                ArrayList<TLRPC.TL_forumTopic> topics = new ArrayList<>();
-                for (int i = 0; i < forumTopics.size(); i++) {
-                    TLRPC.TL_forumTopic topic = forumTopics.get(i).topic;
-                    if (topic == null) {
-                        continue;
-                    }
-                    final boolean matches;
-                    if (isMonoForum) {
-                        // mono-forum topics carry no title; the peer is the topic
-                        matches = getMessagesController().getPeerName(DialogObject.getPeerDialogId(topic.from_id))
-                                .toLowerCase().contains(searchTrimmed);
-                    } else {
-                        matches = topic.title != null && topic.title.toLowerCase().contains(searchTrimmed);
-                    }
-                    if (matches) {
-                        topics.add(topic);
-                        topic.searchQuery = searchTrimmed;
-                    }
-                }
-
-                searchResultTopics.clear();
-                searchResultTopics.addAll(topics);
-                updateRows();
-
+                searchRunnable = null;
+                filterTopics();
                 if (!searchResultTopics.isEmpty()) {
-                    isLoading = false;
-                    //   emptyView.showProgress(isLoading, true);
                     itemsEnterAnimator.showItemsAnimated(0);
                 }
-
-                loadMessages(searchString);
+                loadMessages(query);
             };
             AndroidUtilities.runOnUIThread(searchRunnable, 200);
         }
 
+        private void filterTopics() {
+            final boolean direct = getMessagesController().isMonoForum(-chatId);
+            String query = searchString.trim().toLowerCase(Locale.ROOT);
+            if (direct && query.startsWith("@")) {
+                query = query.substring(1);
+            }
+            searchResultTopics.clear();
+            for (TopicsFragment.Item item : forumTopics) {
+                TLRPC.TL_forumTopic topic = item.topic;
+                if (topic == null) continue;
+                if (!query.isEmpty()) {
+                    long peerId = direct ? DialogObject.getPeerDialogId(topic.from_id) : 0;
+                    String title = direct ? getMessagesController().getPeerName(peerId) : topic.title;
+                    String username = direct ? DialogObject.getPublicUsername(getMessagesController().getUserOrChat(peerId)) : null;
+                    if ((title == null || !title.toLowerCase(Locale.ROOT).contains(query)) &&
+                            (username == null || !username.toLowerCase(Locale.ROOT).contains(query))) {
+                        continue;
+                    }
+                }
+                topic.searchQuery = query.isEmpty() ? null : query;
+                searchResultTopics.add(topic);
+            }
+            updateRows();
+        }
+
         public void setSearchString(String searchString) {
-            if (this.searchString.equals(searchString)) {
+            searchString = searchString.trim();
+            if (!searchString.isEmpty() && this.searchString.equals(searchString)) {
                 return;
             }
             search(viewPages[0], getCurrentPosition(), searchString, false);
         }
 
-        private void loadMessages(String searchString) {
-            if (messagesIsLoading) {
+        private void loadMessages(String query) {
+            if (messageRequestId != 0 || query.isEmpty()) {
                 return;
             }
             TLRPC.TL_messages_search req = new TLRPC.TL_messages_search();
             req.peer = getMessagesController().getInputPeer(-chatId);
             req.filter = new TLRPC.TL_inputMessagesFilterEmpty();
             req.limit = 20;
-            req.q = searchString;
-            if (!searchResultMessages.isEmpty()) {
-                req.offset_id = searchResultMessages.get(searchResultMessages.size() - 1).getId();
-            }
-            messagesIsLoading = true;
-//            if (query.equals(lastMessagesSearchString) && !searchResultMessages.isEmpty()) {
-//                MessageObject lastMessage = searchResultMessages.get(searchResultMessages.size() - 1);
-//                req.offset_id = lastMessage.getId();
-//                req.offset_rate = nextSearchRate;
-//                long id = MessageObject.getPeerId(lastMessage.messageOwner.peer_id);
-//                req.offset_peer = MessagesController.getInstance(currentAccount).getInputPeer(id);
-//            } else {
-//                req.offset_rate = 0;
-//                req.offset_id = 0;
-//                req.offset_peer = new TLRPC.TL_inputPeerEmpty();
-//            }
-            ConnectionsManager.getInstance(currentAccount).sendRequest(req, (response, error) -> AndroidUtilities.runOnUIThread(() -> {
-                if (searchString.equals(this.searchString)) {
-                    int oldRowCount = rowCount;
-                    messagesIsLoading = false;
-                    isLoading = false;
-                    if (response instanceof TLRPC.messages_Messages) {
-                        TLRPC.messages_Messages messages = (TLRPC.messages_Messages) response;
-
-                        for (int i = 0; i < messages.messages.size(); i++) {
-                            TLRPC.Message message = messages.messages.get(i);
-                            MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
-                            messageObject.setQuery(searchString);
-                            searchResultMessages.add(messageObject);
-                        }
-                        updateRows();
-                        canLoadMore = searchResultMessages.size() < messages.count && !messages.messages.isEmpty();
+            req.q = query;
+            req.offset_id = nextOffsetId;
+            final int generation = searchGeneration;
+            messageRequestId = getConnectionsManager().sendRequestTyped(req, AndroidUtilities::runOnUIThread, (messages, error) -> {
+                if (generation != searchGeneration) return;
+                messageRequestId = 0;
+                if (!query.equals(searchString)) return;
+                int oldRowCount = rowCount;
+                canLoadMore = false;
+                if (messages != null && error == null) {
+                    getMessagesController().putUsers(messages.users, false);
+                    getMessagesController().putChats(messages.chats, false);
+                    getMessagesStorage().putUsersAndChats(messages.users, messages.chats, true, true);
+                    for (TLRPC.Message message : messages.messages) {
+                        if (message instanceof TLRPC.TL_messageEmpty || message.action instanceof TLRPC.TL_messageActionHistoryClear) continue;
+                        MessageObject messageObject = new MessageObject(currentAccount, message, false, false);
+                        messageObject.setQuery(query);
+                        searchResultMessages.add(messageObject);
+                    }
+                    if (!messages.messages.isEmpty()) {
+                        nextOffsetId = messages.messages.get(messages.messages.size() - 1).id;
+                        canLoadMore = nextOffsetId != 0 && nextOffsetId != req.offset_id && searchResultMessages.size() < messages.count;
+                    }
+                    if (getMessagesController().isMonoForum(-chatId)) {
+                        // The response may have supplied names missing from the local topic list.
+                        filterTopics();
                     } else {
-                        canLoadMore = false;
+                        updateRows();
                     }
-
-                    if (rowCount == 0) {
-                        emptyView.showProgress(isLoading, true);
-                    }
-                    itemsEnterAnimator.showItemsAnimated(oldRowCount);
+                } else if (rowCount == 0) {
+                    emptyView.title.setText(getString(R.string.ErrorOccurred));
                 }
-            }));
+                emptyView.showProgress(false, true);
+                itemsEnterAnimator.showItemsAnimated(oldRowCount);
+            });
         }
 
         private void updateRows() {
@@ -3852,13 +3864,10 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
                     if (getMessagesController().isMonoForum(-chatId)) {
                         TopicDialogCell dialogCell = (TopicDialogCell) holder.itemView;
                         TLRPC.Message tlMessage = topic.topMessage;
-                        if (tlMessage != null) {
-                            MessageObject messageObject = new MessageObject(currentAccount, tlMessage, false, false);
-                            dialogCell.forumTopic = topic;
-                            dialogCell.setDialog(DialogObject.getPeerDialogId(topic.from_id), messageObject, tlMessage.date, false, false);
-                            dialogCell.isSavedDialogCell = true;
-                            dialogCell.drawDivider = position != topicsEndRow - 1;
-                        }
+                        MessageObject messageObject = tlMessage == null ? null : new MessageObject(currentAccount, tlMessage, false, false);
+                        dialogCell.forumTopic = topic;
+                        dialogCell.setDialog(DialogObject.getPeerDialogId(topic.from_id), messageObject, tlMessage == null ? 0 : tlMessage.date, false, false);
+                        dialogCell.useSeparator = position != topicsEndRow - 1;
                     } else {
                         TopicSearchCell topicSearchCell = (TopicSearchCell) holder.itemView;
                         topicSearchCell.setTopic(topic);
@@ -3880,19 +3889,17 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
                         }
                     }
                     TLRPC.TL_forumTopic topic = topicsController.findTopic(chatId, topicId);
-                    if (topic == null) {
-                        FileLog.d("cant find topic " + topicId);
-                    } else if (getMessagesController().isMonoForum(-chatId)) {
+                    if (getMessagesController().isMonoForum(-chatId)) {
                         dialogCell.isMonoForumTopicDialog = true;
                         dialogCell.drawAvatar = true;
-                        dialogCell.forumTopic = topic;
+                        dialogCell.forumTopic = topic != null && DialogObject.getPeerDialogId(topic.from_id) == topicId ? topic : null;
                         dialogCell.messagePaddingStart = 72;
                         dialogCell.chekBoxPaddingTop = 42;
                         dialogCell.heightDefault = 72;
                         dialogCell.heightThreeLines = 78;
-                        dialogCell.setDialog(DialogObject.getPeerDialogId(topic.from_id), message, message.messageOwner.date, false, false);
-                        dialogCell.isSavedDialogCell = true;
-                    } else {
+                        dialogCell.useSeparator = position != messagesEndRow - 1;
+                        dialogCell.setDialog(topicId != 0 ? topicId : message.getDialogId(), message, message.messageOwner.date, false, false);
+                    } else if (topic != null) {
                         dialogCell.setForumTopic(topic, message.getDialogId(), message, false, false);
                         dialogCell.setTopicIcon(topic);
                     }
@@ -3915,9 +3922,6 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
 
             @Override
             public int getItemCount() {
-                if (isLoading) {
-                    return 0;
-                }
                 return rowCount;
             }
 

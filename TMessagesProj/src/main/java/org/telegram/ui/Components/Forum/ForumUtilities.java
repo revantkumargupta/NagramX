@@ -296,15 +296,26 @@ public class ForumUtilities {
         }
         args.putLong("chat_id", chatId);
 
+        final boolean direct = ChatObject.isMonoForum(chatLocal);
         if (fromMessageId != 0) {
             args.putInt("message_id", fromMessageId);
-        } else if (topic.read_inbox_max_id == 0) {
+        } else if (!direct && topic.read_inbox_max_id == 0) {
             //scroll to first message in topic
             args.putInt("message_id", topic.id);
         }
         args.putInt("unread_count", topic.unread_count);
         args.putBoolean("historyPreloaded", false);
         ChatActivity chatActivity = new ChatActivity(args);
+        if (fromMessageId != 0) {
+            chatActivity.highlightMessageId = fromMessageId;
+        }
+        if (direct) {
+            // A channel DM is keyed by a peer. Its synthetic topic ID is not a message ID.
+            if (ChatObject.canManageMonoForum(baseFragment.getCurrentAccount(), chatLocal)) {
+                chatActivity.setMonoForumThreadMessages(topic.read_inbox_max_id, topic.read_outbox_max_id, topic);
+            }
+            return chatActivity;
+        }
         TLRPC.Message message = topic.topicStartMessage;
         if (message == null) {
             TLRPC.TL_forumTopic topicLocal = baseFragment.getMessagesController().getTopicsController().findTopic(chatId, topic.id);
@@ -319,9 +330,6 @@ public class ForumUtilities {
         ArrayList<MessageObject> messageObjects = new ArrayList<>();
         messageObjects.add(new MessageObject(baseFragment.getCurrentAccount(), message, false, false));
         chatActivity.setThreadMessages(messageObjects, chatLocal, topic.id, topic.read_inbox_max_id, topic.read_outbox_max_id, topic);
-        if (fromMessageId != 0) {
-            chatActivity.highlightMessageId = fromMessageId;
-        }
         return chatActivity;
     }
 

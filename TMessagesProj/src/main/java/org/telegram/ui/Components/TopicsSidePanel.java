@@ -61,12 +61,14 @@ import org.telegram.messenger.Utilities;
 import org.telegram.tgnet.ConnectionsManager;
 import org.telegram.tgnet.TLObject;
 import org.telegram.tgnet.TLRPC;
+import org.telegram.ui.ActionBar.ActionBarMenuItem.ActionBarMenuItemSearchListener;
 import org.telegram.ui.ActionBar.Theme;
 import org.telegram.ui.Components.Forum.ForumUtilities;
 
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Locale;
 
 /**
  * The topics as a panel that slides in from the right, over the chat it pushes aside: the sidebar, apart from the
@@ -80,6 +82,7 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
     public interface Delegate {
         /** 0 for all messages; a topic id, or the peer's dialog id in a monoforum or saved messages. */
         void onTopicSelected(long topicId);
+        void onSearchMessages(String query);
         /** The button over the chat, in a bot forum: back from the sidebar to the tabs. */
         void onProgressChanged(float progress);
         void onNewTopic();
@@ -117,7 +120,7 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
     private ValueAnimator animator;
     private long currentTopicId;
     private String query = "";
-    // the server's matches for the query and filters, under the local ones (not in saved messages or direct messages: no search there)
+    // Server topic search is only available for ordinary forums.
     private final ArrayList<TLRPC.TL_forumTopic> serverResults = new ArrayList<>();
     private int serverSearchReqId;
     private Runnable serverSearch;
@@ -290,7 +293,8 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
         searchIcon.setScaleType(ImageView.ScaleType.FIT_CENTER);
         searchIcon.setImageResource(R.drawable.outline_header_search);
         searchIcon.setColorFilter(new PorterDuffColorFilter(getThemedColor(Theme.key_windowBackgroundWhiteGrayText), PorterDuff.Mode.SRC_IN));
-        searchContainer.addView(searchIcon, LayoutHelper.createFrame(20, 20, Gravity.LEFT | Gravity.CENTER_VERTICAL, 14, 0, 0, 0));
+        searchIcon.setPadding(dp(14), dp(14), dp(14), dp(14));
+        searchContainer.addView(searchIcon, LayoutHelper.createFrame(48, 48, Gravity.LEFT | Gravity.CENTER_VERTICAL));
         searchField = new EditText(context);
         searchField.setBackground(null);
         searchField.setPadding(0, 0, 0, 0);
@@ -305,12 +309,23 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override
             public void afterTextChanged(Editable s) {
-                query = s.toString().trim().toLowerCase();
+                query = s.toString().trim().toLowerCase(Locale.ROOT);
                 if (query.startsWith("@")) query = query.substring(1);
                 scheduleServerSearch(true);
                 update();
             }
         });
+        if (mono) {
+            searchIcon.setContentDescription(getString(R.string.SearchMessages));
+            searchIcon.setOnClickListener(v -> searchMessages());
+            searchField.setOnEditorActionListener((v, action, event) -> {
+                if (ActionBarMenuItemSearchListener.isSearchAction(action, event)) {
+                    searchMessages();
+                    return true;
+                }
+                return false;
+            });
+        }
         searchContainer.addView(searchField, LayoutHelper.createFrame(LayoutHelper.MATCH_PARENT, LayoutHelper.MATCH_PARENT, Gravity.FILL, 48, 0, 12, 0));
         panel.addView(searchContainer, LayoutHelper.createFrameMarginPx(LayoutHelper.MATCH_PARENT, 48, Gravity.LEFT | Gravity.TOP, dp(12) - shadowPad, top + dp(56) - shadowPad, dp(8) - shadowPad, 0));
 
@@ -334,6 +349,10 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
         listView.setAdapter(adapter = new Adapter());
         listView.setOnItemClickListener((view, position) -> {
             final Item item = adapter.items.get(position);
+            if (item.messageSearch) {
+                searchMessages();
+                return;
+            }
             if (delegate != null) {
                 delegate.onTopicSelected(item.getId());
             }
@@ -1112,6 +1131,19 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
         }
     }
 
+    private void searchMessages() {
+        final String text = searchField.getText().toString().trim();
+        if (text.isEmpty()) {
+            searchField.requestFocus();
+            AndroidUtilities.showKeyboard(searchField);
+            return;
+        }
+        searchField.setText("");
+        searchField.clearFocus();
+        close();
+        if (delegate != null) delegate.onSearchMessages(text);
+    }
+
     private boolean isServerSearching() {
         return !saved && !mono && (!TextUtils.isEmpty(query) || isFiltered());
     }
@@ -1154,12 +1186,13 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
     }
 
     private boolean titleMatches(Item item) {
-        return getItemTitle(item).toLowerCase().contains(query);
+        final String title = getItemTitle(item);
+        return title != null && title.toLowerCase(Locale.ROOT).contains(query);
     }
 
     private boolean usernameMatches(Item item) {
         final String username = getItemUsername(item);
-        return username != null && username.toLowerCase().contains(query);
+        return username != null && username.toLowerCase(Locale.ROOT).contains(query);
     }
 
     private boolean matchesQuery(Item item) {
@@ -1167,6 +1200,7 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
     }
 
     private class Item {
+        boolean messageSearch;
         TLRPC.TL_forumTopic topic; // null for all messages
         SavedMessagesController.SavedDialog savedDialog; // in saved messages
 
@@ -1192,6 +1226,10 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
             if (!saved) updateTags();
             if (TextUtils.isEmpty(query) && !isFiltered()) {
                 items.add(new Item());
+            } else if (mono) {
+                final Item search = new Item();
+                search.messageSearch = true;
+                items.add(search);
             }
             if (saved) {
                 for (SavedMessagesController.SavedDialog d : MessagesController.getInstance(currentAccount).getSavedMessagesController().allDialogs) {
@@ -1356,7 +1394,13 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
             TLRPC.Message top;
             CharSequence title;
             int unread = 0;
-            if (item.savedDialog != null) {
+            if (item.messageSearch) {
+                title = getString(R.string.SearchMessages);
+                top = null;
+                muted = pinned = false;
+                iconView.setImageResource(R.drawable.outline_header_search);
+                iconView.setColorFilter(new PorterDuffColorFilter(gray, PorterDuff.Mode.SRC_IN));
+            } else if (item.savedDialog != null) {
                 final SavedMessagesController.SavedDialog d = item.savedDialog;
                 title = getSavedDialogTitle(d.dialogId);
                 top = d.message != null ? d.message.messageOwner : null;
@@ -1421,7 +1465,7 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
                     iconView.setImageDrawable(ForumUtilities.createTopicDrawable(topic, false));
                 }
             }
-            selected = item.getId() == currentTopicId;
+            selected = !item.messageSearch && item.getId() == currentTopicId;
             counter = unread > 0 ? (unread > 999 ? "999+" : String.valueOf(unread)) : null;
 
             titlePaint.setColor(getThemedColor(Theme.key_windowBackgroundWhiteBlackText));
@@ -1434,7 +1478,9 @@ public class TopicsSidePanel extends FrameLayout implements NotificationCenter.N
             int titleWidth = width - dp(26) - timeLayout.getWidth() - dp(6) - (muted ? dp(18) : 0) - (pinned ? dp(19) : 0);
             CharSequence shownTitle = title == null ? "" : title.toString().replace('\n', ' ');
             CharSequence preview = getPreview(top, !mono && !saved);
-            if (!TextUtils.isEmpty(query)) {
+            if (item.messageSearch) {
+                preview = searchField.getText().toString().trim();
+            } else if (!TextUtils.isEmpty(query)) {
                 // the matched part is highlighted; a row found by its username shows it instead of the last message
                 if (titleMatches(item)) {
                     final CharSequence highlighted = AndroidUtilities.highlightText(shownTitle, query, resourcesProvider);

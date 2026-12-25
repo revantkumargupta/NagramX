@@ -3693,6 +3693,9 @@ public class ChatActivity extends BaseFragment implements
 
     @Override
     public void onFragmentDestroy() {
+        if (searchItemListener != null && ChatObject.isMonoForum(currentChat)) {
+            searchItemListener.cancelDirectSearch();
+        }
         AndroidUtilities.cancelRunOnUIThread(addToChatsOfferEnd); // [NEWS-ADD-CHATS]
         if (channelMembershipMenu != null) channelMembershipMenu.dismissImmediately();
         TranscribeButton.stopLocal(dialog_id); // [DICTATION] on-device transcriptions of this chat's voice messages
@@ -11121,6 +11124,14 @@ public class ChatActivity extends BaseFragment implements
     private TopicsSidePanel ensureTopicsPanel() {
         if (topicsPanel == null && getContext() != null && contentView != null) {
             topicsPanel = new TopicsSidePanel(getContext(), currentAccount, getDialogId(), themeDelegate, new TopicsSidePanel.Delegate() {
+                @Override
+                public void onSearchMessages(String query) {
+                    if (topicsTabs != null && getTopicId() != 0) {
+                        topicsTabs.selectTopic(0, false);
+                    }
+                    openSearchWithText(query);
+                }
+
                 @Override
                 public void onTopicSelected(long topicId) {
                     if (isSavedMessagesSidebar()) {
@@ -26282,6 +26293,9 @@ public class ChatActivity extends BaseFragment implements
                 updateSearchUpDownButtonVisibility(true);
                 boolean jumpToMessage = (Boolean) args[6];
                 updateSearchButtons((Integer) args[2], (Integer) args[4], (Integer) args[5]);
+                if (args.length > 7 && args[7] instanceof TLRPC.TL_error && searchCountText != null) {
+                    searchCountText.setText(getString(R.string.ErrorOccurred), false);
+                }
                 if (jumpToMessage) {
                     int messageId = (Integer) args[1];
                     long did = (Long) args[3];
@@ -38759,8 +38773,17 @@ public class ChatActivity extends BaseFragment implements
         if (searchItem != null) {
             searchItem.setSearchFieldText(text, false);
         }
-        getMediaDataController().searchMessagesInChat(searchingQuery = (text == null ? "" : text), dialog_id, mergeDialogId, classGuid, 0, threadMessageId, false, searchingUserMessages, searchingChatMessages, !TextUtils.isEmpty(text), searchingReaction, searchingType = null);
+        searchingQuery = text == null ? "" : text;
+        searchingType = null;
+        if (!ChatObject.isMonoForum(currentChat) || !isEmptyChatSearch()) {
+            getMediaDataController().searchMessagesInChat(searchingQuery, dialog_id, mergeDialogId, classGuid, 0, threadMessageId, false, searchingUserMessages, searchingChatMessages, !TextUtils.isEmpty(text), searchingReaction, searchingType);
+        }
         updatePinnedMessageView(true);
+    }
+
+    private boolean isEmptyChatSearch() {
+        return TextUtils.isEmpty(searchingQuery) && searchingType == null && searchingUserMessages == null &&
+                searchingChatMessages == null && searchingReaction == null;
     }
 
     public void openHashtagSearch(String hashtag) {
@@ -42263,6 +42286,18 @@ public class ChatActivity extends BaseFragment implements
 
     boolean searchWas;
     private class SearchItemListener extends ActionBarMenuItem.ActionBarMenuItemSearchListener {
+        private Runnable pendingDirectSearch;
+
+        private void cancelDirectSearch() {
+            if (pendingDirectSearch != null) {
+                AndroidUtilities.cancelRunOnUIThread(pendingDirectSearch);
+                pendingDirectSearch = null;
+            }
+            getMediaDataController().cancelChatSearch(classGuid);
+            if (searchItem != null) {
+                searchItem.setShowSearchProgress(false);
+            }
+        }
 
         @Override
         public boolean canCollapseSearch() {
@@ -42306,6 +42341,9 @@ public class ChatActivity extends BaseFragment implements
 
         @Override
         public void onSearchCollapse() {
+            if (ChatObject.isMonoForum(currentChat)) {
+                cancelDirectSearch();
+            }
             searching = false;
             updatePagedownButtonVisibility(true);
             updateSearchUpDownButtonVisibility(true);
@@ -42434,7 +42472,7 @@ public class ChatActivity extends BaseFragment implements
             searching = true;
             updatePagedownButtonVisibility(true);
             updateSearchUpDownButtonVisibility(true);
-            if ((threadMessageId != 0 && chatMode != MODE_SAVED || UserObject.isReplyUser(currentUser)) && !preventReopenSearchWithText) {
+            if ((threadMessageId != 0 && chatMode != MODE_SAVED && chatMode != MODE_SUGGESTIONS || UserObject.isReplyUser(currentUser)) && !preventReopenSearchWithText) {
                 openSearchWithText(null);
             }
             if (openSearchKeyboard) {
@@ -42476,12 +42514,22 @@ public class ChatActivity extends BaseFragment implements
 
         @Override
         public void onSearchPressed(EditText editText) {
+            if (pendingDirectSearch != null) {
+                cancelDirectSearch();
+                if (editText == null) {
+                    editText = searchItem.getSearchField();
+                }
+            }
             searchWas = true;
             updateSearchButtons(0, 0, -1);
 
             boolean hashtags = false;
             boolean channelHashtags = false;
             searchingQuery = editText != null ? editText.getText().toString() : searchingQuery;
+            if (ChatObject.isMonoForum(currentChat)) {
+                if (searchingQuery != null) searchingQuery = searchingQuery.trim();
+                if (isEmptyChatSearch() && searchingHashtag == null) return;
+            }
             if (!TextUtils.isEmpty(searchingQuery) && (searchingQuery.startsWith("$") || searchingQuery.startsWith("#"))) {
                 hashtags = true;
                 createSearchHashtagViewsIfNeeded();
@@ -42542,6 +42590,27 @@ public class ChatActivity extends BaseFragment implements
                 showMessagesSearchListView(false);
             }
             createSearchContainer();
+            if (searching && ChatObject.isMonoForum(currentChat) && !searchingForUser && searchingHashtag == null) {
+                final boolean hadQuery = !TextUtils.isEmpty(searchingQuery);
+                cancelDirectSearch();
+                searchingQuery = "";
+                updateSearchButtons(0, 0, -1);
+                if (hadQuery) {
+                    updateSearchUpDownButtonVisibility(true);
+                    updateVisibleRows();
+                }
+                final String query = editText.getText().toString().trim();
+                // Hashtags can open a separate screen. Only do that on explicit submission.
+                if (!query.isEmpty() && !query.startsWith("#") && !query.startsWith("$")) {
+                    pendingDirectSearch = () -> {
+                        pendingDirectSearch = null;
+                        if (searching && !query.equals(searchingQuery) && query.equals(editText.getText().toString().trim())) {
+                            onSearchPressed(editText);
+                        }
+                    };
+                    AndroidUtilities.runOnUIThread(pendingDirectSearch, 350);
+                }
+            }
             if (searchingForUser) {
                 mentionContainer.getAdapter().searchUsernameOrHashtag("@" + editText.getText().toString(), 0, messages, true, true);
             } else if (searchingUserMessages == null && searchingChatMessages == null && searchUserButton != null && TextUtils.equals(editText.getText(), LocaleController.getString(R.string.SearchFrom))) {
