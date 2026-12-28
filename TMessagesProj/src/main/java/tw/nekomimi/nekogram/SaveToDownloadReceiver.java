@@ -50,37 +50,47 @@ public class SaveToDownloadReceiver extends BroadcastReceiver {
         }
     }
 
-    public static int createNotificationId() {
+    public static synchronized int createNotificationId() {
         return notificationIdStart++;
     }
 
-    public static void showNotification(Context context, int notificationId, int count, Runnable callback) {
+    public static void showNotification(Context context, int notificationId, int count, boolean gallery, Runnable callback) {
+        if (!getNotificationManager().areNotificationsEnabled()) return;
         NotificationsController.checkOtherNotificationsChannel();
         Intent intent = new Intent(context, SaveToDownloadReceiver.class)
                 .setAction(ACTION_CANCEL_DOWNLOAD)
                 .putExtra(EXTRA_ID, notificationId);
         PendingIntent pendingIntent = PendingIntent.getBroadcast(context, notificationId, intent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, NotificationsController.OTHER_NOTIFICATIONS_CHANNEL)
-                .setContentTitle(LocaleController.formatPluralString("SaveToDownloadCount", count))
+        NotificationCompat.Builder builder = new NotificationCompat.Builder(context.getApplicationContext(), NotificationsController.OTHER_NOTIFICATIONS_CHANNEL)
+                .setContentTitle(gallery ? getString(R.string.SaveToGallery) : LocaleController.formatPluralString("SaveToDownloadCount", count))
                 .setCategory(NotificationCompat.CATEGORY_STATUS)
                 .setProgress(100, 0, true)
                 .setSmallIcon(android.R.drawable.stat_sys_download)
                 .setColor(NekoXConfig.getNotificationColor())
                 .setOngoing(true)
+                .setOnlyAlertOnce(true)
                 .addAction(R.drawable.ic_close_white, getString(R.string.Cancel), pendingIntent);
         callbacks.put(notificationId, callback);
         builders.put(notificationId, builder);
-        getNotificationManager().notify(NOTIFICATION_TAG, notificationId, builder.build());
+        postNotification(notificationId, builder);
     }
 
     public static void updateNotification(int notificationId, int progress) {
         NotificationCompat.Builder builder = builders.get(notificationId);
-        if (builder != null) {
-            builder.setProgress(100, progress, false);
+        // A short save can finish before the delayed notification is shown.
+        if (builder == null) return;
+        builder.setProgress(100, Math.max(0, Math.min(100, progress)), false);
+        postNotification(notificationId, builder);
+    }
+
+    private static void postNotification(int notificationId, NotificationCompat.Builder builder) {
+        try {
             getNotificationManager().notify(NOTIFICATION_TAG, notificationId, builder.build());
-        } else {
-            cancelNotification(notificationId);
+        } catch (SecurityException denied) {
+            // Notification access can be revoked during a save. The export can still finish.
+            callbacks.remove(notificationId);
+            builders.remove(notificationId);
         }
     }
 

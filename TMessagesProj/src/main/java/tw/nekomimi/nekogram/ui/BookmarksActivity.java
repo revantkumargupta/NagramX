@@ -38,7 +38,6 @@ import com.radolyn.ayugram.proprietary.AyuMessageUtils;
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ChatObject;
 import org.telegram.messenger.DialogObject;
-import org.telegram.messenger.FileLoader;
 import org.telegram.messenger.MediaController;
 import org.telegram.messenger.MessageObject;
 import org.telegram.messenger.MessagesStorage;
@@ -68,8 +67,8 @@ import org.telegram.utils.glass.source.GlassSourceColor;
 import org.telegram.ui.Components.chat.layouts.ChatActivitySideControlsButtonsLayout;
 import org.telegram.ui.Components.inset.WindowInsetsStateHolder;
 
-import java.io.File;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 
 import kotlin.Unit;
@@ -692,29 +691,7 @@ public class BookmarksActivity extends NekoDelegateFragment {
                 } else if (option == OPTION_COPY_PHOTO_AS_STICKER) {
                     MessageHelper.addMessageToClipboardAsSticker(msg, () -> BulletinFactory.of(this).createCopyBulletin(getString(R.string.PhotoCopied)).show());
                 } else if (option == OPTION_SAVE_TO_GALLERY) {
-                    String path = null;
-                    if (!TextUtils.isEmpty(msg.messageOwner.attachPath)) {
-                        File temp = new File(msg.messageOwner.attachPath);
-                        if (temp.exists()) {
-                            path = msg.messageOwner.attachPath;
-                        }
-                    }
-                    if (TextUtils.isEmpty(path)) {
-                        File f = FileLoader.getInstance(getCurrentAccount()).getPathToMessage(msg.messageOwner);
-                        if (f != null && f.exists()) {
-                            path = f.getPath();
-                        }
-                    }
-                    if (!TextUtils.isEmpty(path)) {
-                        MediaController.saveFile(msg, path, getParentActivity(), msg.isVideo() ? 1 : 0, null, null, uri -> {
-                            if (getParentActivity() != null) {
-                                BulletinFactory.of(this).createDownloadBulletin(
-                                        msg.isVideo() ? BulletinFactory.FileType.VIDEO : BulletinFactory.FileType.PHOTO,
-                                        getResourceProvider()
-                                ).show();
-                            }
-                        });
-                    }
+                    MediaController.saveMessagesToGallery(this, Collections.singletonList(msg));
                 } else if (option == OPTION_SAVE_TO_DOWNLOADS) {
                     ArrayList<MessageObject> messageObjects = new ArrayList<>();
                     messageObjects.add(msg);

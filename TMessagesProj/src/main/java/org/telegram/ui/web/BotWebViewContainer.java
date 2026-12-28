@@ -2860,8 +2860,8 @@ public abstract class BotWebViewContainer extends FrameLayout implements Notific
                     return;
                 }
                 if (downloads.getCached(url) != null) {
-                    downloads.download(url, file_name);
-                    notifyEvent(requestContext, "file_download_requested", obj("status", "downloading"));
+                    boolean accepted = downloads.download(url, file_name) != null;
+                    notifyEvent(requestContext, "file_download_requested", obj("status", accepted ? "downloading" : "cancelled"));
                     return;
                 }
 
@@ -2882,8 +2882,8 @@ public abstract class BotWebViewContainer extends FrameLayout implements Notific
                             return;
                         }
 
-                        downloads.download(finalUrl, finalFileName);
-                        notifyEvent(requestContext, "file_download_requested", obj("status", "downloading"));
+                        boolean accepted = downloads.download(finalUrl, finalFileName) != null;
+                        notifyEvent(requestContext, "file_download_requested", obj("status", accepted ? "downloading" : "cancelled"));
                     });
                 }));
                 break;

@@ -90,10 +90,10 @@ public class BotDownloads {
     }
 
     private BotDownloads(Context context, int currentAccount, long botId) {
-        this.context = context;
+        this.context = context.getApplicationContext();
         this.currentAccount = currentAccount;
         this.botId = botId;
-        this.downloadManager = (DownloadManager) context.getSystemService(Context.DOWNLOAD_SERVICE);
+        this.downloadManager = (DownloadManager) this.context.getSystemService(Context.DOWNLOAD_SERVICE);
 
         final SharedPreferences prefs = context.getSharedPreferences(PREF + currentAccount, Activity.MODE_PRIVATE);
         final Set<String> jsons = prefs.getStringSet("" + botId, null);
@@ -101,7 +101,7 @@ public class BotDownloads {
             for (String json : jsons) {
                 try {
                     final FileDownload file = new FileDownload(new JSONObject(json));
-                    if (file.file != null && file.file.exists()) {
+                    if (file.done && file.file != null && file.file.isFile()) {
                         files.add(file);
                     }
                 } catch (Exception e) {
@@ -113,7 +113,7 @@ public class BotDownloads {
 
     public FileDownload getCached(String url) {
         for (FileDownload file : files) {
-            if (TextUtils.equals(file.url, url) && file.done)
+            if (TextUtils.equals(file.url, url) && file.done && file.file != null && file.file.isFile())
                 return file;
         }
         return null;
@@ -128,7 +128,13 @@ public class BotDownloads {
             return cached;
         }
 
-        final FileDownload file = new FileDownload(url, file_name);
+        final FileDownload file;
+        try {
+            file = new FileDownload(url, file_name);
+        } catch (RuntimeException e) {
+            FileLog.e(e);
+            return null;
+        }
         currentFile = file;
         file.shown = false;
         files.add(file);
@@ -159,23 +165,32 @@ public class BotDownloads {
     }
 
     public void cancel(FileDownload file) {
-        if (file == null) return;
-        file.cancelled = true;
+        if (file == null || file.done || file.cancelled) return;
         if (file.id != null) {
-            downloadManager.remove(file.id);
-            file.id = null;
+            try {
+                downloadManager.remove(file.id);
+            } catch (RuntimeException e) {
+                FileLog.e(e);
+            }
         }
+        stopTracking(file);
+    }
+
+    private void stopTracking(FileDownload file) {
+        AndroidUtilities.cancelRunOnUIThread(file.updateProgressRunnable);
+        file.cancelled = true;
+        file.id = null;
         files.remove(file);
+        save();
         postNotify();
     }
 
     public void save() {
         final SharedPreferences prefs = context.getSharedPreferences(PREF + currentAccount, Activity.MODE_PRIVATE);
         final SharedPreferences.Editor edit = prefs.edit();
-        edit.clear();
         final HashSet<String> set = new HashSet<>();
         for (FileDownload file : files) {
-            set.add(file.toJSON().toString());
+            if (file.done) set.add(file.toJSON().toString());
         }
         edit.putStringSet("" + botId, set);
         edit.apply();
@@ -232,7 +247,7 @@ public class BotDownloads {
             final JSONObject json = new JSONObject();
             try {
                 json.put("url", url);
-                json.put("file_name", file_name);;
+                json.put("file_name", file_name);
                 json.put("size", size);
                 json.put("path", file == null ? null : file.getAbsolutePath());
                 json.put("done", done);
@@ -244,46 +259,53 @@ public class BotDownloads {
         }
 
         private final Runnable updateProgressRunnable = this::updateProgress;
+        private int queryFailures;
+
         private void updateProgress() {
-            if (done || cancelled)
+            if (done || cancelled || id == null)
                 return;
             AndroidUtilities.cancelRunOnUIThread(updateProgressRunnable);
             last_progress_time = System.currentTimeMillis();
             final DownloadManager.Query query = new DownloadManager.Query();
             query.setFilterById(id);
-            Cursor cursor = null;
-            try {
-                cursor = downloadManager.query(query);
-                if (cursor.moveToFirst()) {
-                    int status = cursor.getInt(cursor.getColumnIndex(DownloadManager.COLUMN_STATUS));
-                    if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                        String localUri = cursor.getString(cursor.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI));
-                        this.file = new File(Uri.parse(localUri).getPath());
-                        done = true;
-                        size = this.file.length();
-                        if (size <= 0) {
-                            cancel();
-                        }
-                        save();
-                    } else if (status == DownloadManager.STATUS_FAILED) {
-                        cancel();
+            try (Cursor cursor = downloadManager.query(query)) {
+                if (cursor == null || !cursor.moveToFirst()) {
+                    stopTracking(this);
+                    return;
+                }
+                int status = cursor.getInt(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_STATUS));
+                if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                    String local = cursor.getString(cursor.getColumnIndexOrThrow(DownloadManager.COLUMN_LOCAL_URI));
+                    String path = TextUtils.isEmpty(local) ? null : Uri.parse(local).getPath();
+                    File result = path == null ? null : new File(path);
+                    if (result == null || !result.isFile()) {
+                        // A provider may return an inaccessible path. Do not remove a completed download.
+                        stopTracking(this);
                         return;
-                    } else {
-                        loaded_size = cursor.getLong(cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR));
-                        size = cursor.getLong(cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES));
-                        AndroidUtilities.runOnUIThread(updateProgressRunnable, 160L);
                     }
+                    file = result;
+                    done = true;
+                    loaded_size = size = file.length();
+                    save();
+                } else if (status == DownloadManager.STATUS_FAILED) {
+                    stopTracking(this);
+                    return;
                 } else {
-                    if (!done) {
-                        cancel();
-                    }
+                    int loaded = cursor.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR);
+                    int total = cursor.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES);
+                    if (loaded >= 0) loaded_size = cursor.getLong(loaded);
+                    if (total >= 0) size = cursor.getLong(total);
+                    AndroidUtilities.runOnUIThread(updateProgressRunnable, 160L);
                 }
-            } catch (Exception e) {
+                queryFailures = 0;
+            } catch (RuntimeException e) {
                 FileLog.e(e);
-            } finally {
-                if (cursor != null) {
-                    cursor.close();
+                if (++queryFailures < 3) {
+                    AndroidUtilities.runOnUIThread(updateProgressRunnable, 1000L);
+                } else {
+                    stopTracking(this);
                 }
+                return;
             }
             postNotify();
         }

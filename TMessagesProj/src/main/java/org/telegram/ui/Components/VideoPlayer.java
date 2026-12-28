@@ -104,12 +104,12 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.concurrent.ConcurrentHashMap;
 
 import xyz.nextalone.nagram.NaConfig;
 
@@ -178,6 +178,8 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     private boolean mixedAudio;
     public boolean allowMultipleInstances;
 
+    private volatile long sourceGeneration;
+    private long videoByteOffset;
     private boolean triedReinit;
     private boolean triedAv1Fallback;
 
@@ -331,6 +333,11 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     }
 
     public void preparePlayerLoop(Uri videoUri, String videoType, Uri audioUri, String audioType) {
+        if (!Objects.equals(this.videoUri, videoUri) || !Objects.equals(this.audioUri, audioUri)) {
+            triedReinit = false;
+            triedAv1Fallback = false;
+        }
+        sourceGeneration++;
         this.videoQualities = null;
         this.videoQualityToSelect = null;
         this.currentQualityUri = null;
@@ -408,6 +415,12 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     }
 
     public void preparePlayer(Uri uri, String type, int priority, long videoByteOffset) {
+        if (!Objects.equals(this.videoUri, uri) || this.videoByteOffset != videoByteOffset || loopingMediaSource) {
+            triedReinit = false;
+            triedAv1Fallback = false;
+        }
+        sourceGeneration++;
+        this.videoByteOffset = videoByteOffset;
         this.videoQualities = null;
         this.videoQualityToSelect = null;
         this.currentQualityUri = null;
@@ -431,7 +444,11 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     }
 
     public void preparePlayer(ArrayList<Quality> qualities, Quality select) {
-        if (videoQualities != qualities) triedAv1Fallback = false;
+        if (videoQualities != qualities) {
+            triedReinit = false;
+            triedAv1Fallback = false;
+        }
+        sourceGeneration++;
         this.videoQualities = qualities;
         this.videoQualityToSelect = select;
         this.currentQualityUri = null;
@@ -1010,10 +1027,11 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
 
     public static VideoUri getCachedQuality(ArrayList<Quality> qualities) {
         if (qualities == null) return null;
-        for (final Quality q : qualities)
-        for (final VideoUri v : q.uris)
-            if (v.isCached())
-                return v;
+        for (final Quality q : qualities) {
+            for (final VideoUri v : q.uris) {
+                if (v.isCached()) return v;
+            }
+        }
         return null;
     }
 
@@ -1065,12 +1083,11 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
         }
     }
 
-    private static HashMap<String, Boolean> cachedSupportedCodec;
+    private static final ConcurrentHashMap<String, Boolean> cachedSupportedCodec = new ConcurrentHashMap<>();
     public static boolean supportsHardwareDecoder(String codec) {
         try {
             final String mime = toMime(codec);
             if (mime == null) return false;
-            if (cachedSupportedCodec == null) cachedSupportedCodec = new HashMap<>();
             Boolean cached = cachedSupportedCodec.get(mime);
             if (cached != null) return cached;
             if (MessagesController.getGlobalMainSettings().getBoolean("unsupport_" + mime, false)) {
@@ -1190,23 +1207,23 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
             return qualities;
         }
 
-        public static ArrayList<Quality> filterByCodec(ArrayList<Quality> qualities) {
+        // MessageObject and other players may share these lists. A decoder failure in
+        // this player must not destroy the available tracks of another player.
+        static ArrayList<Quality> withoutAv1(ArrayList<Quality> qualities) {
             if (qualities == null) return null;
-            for (int i = 0; i < qualities.size(); ++i) {
-                Quality q = qualities.get(i);
-                for (int j = 0; j < q.uris.size(); ++j) {
-                    VideoUri u = q.uris.get(j);
-                    if (!TextUtils.isEmpty(u.codec) && !supportsHardwareDecoder(u.codec)) {
-                        q.uris.remove(j);
-                        j--;
-                    }
+            ArrayList<Quality> result = new ArrayList<>();
+            for (Quality q : qualities) {
+                Quality alternative = null;
+                for (VideoUri uri : q.uris) {
+                    if ("av1".equalsIgnoreCase(uri.codec) || "av01".equalsIgnoreCase(uri.codec)) continue;
+                    if (alternative == null) alternative = new Quality(uri);
+                    else alternative.uris.add(uri);
                 }
-                if (q.uris.isEmpty()) {
-                    qualities.remove(i);
-                    i--;
+                if (alternative != null) {
+                    result.add(alternative.uris.size() == q.uris.size() ? q : alternative);
                 }
             }
-            return qualities;
+            return result;
         }
 
         @NonNull
@@ -1768,8 +1785,9 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     @Override
     public void onPlayerError(PlaybackException error) {
         final ExoPlayer failedPlayer = player;
+        final long failedSource = sourceGeneration;
         AndroidUtilities.runOnUIThread(() -> {
-            if (player == null || player != failedPlayer) return;
+            if (player == null || player != failedPlayer || failedSource != sourceGeneration) return;
             Throwable cause = error.getCause();
             if (!triedAv1Fallback && cause instanceof MediaCodecDecoderException) {
                 String decoder = cause.toString().toLowerCase(Locale.ROOT);
@@ -1778,53 +1796,38 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
                     FileLog.e(error);
                     FileLog.e("av1 codec failed, we think this codec is not supported");
                     MessagesController.getGlobalMainSettings().edit().putBoolean("unsupport_video/av01", true).apply();
-                    if (cachedSupportedCodec != null) {
-                        cachedSupportedCodec.clear();
-                    }
-                    videoQualities = Quality.filterByCodec(videoQualities);
-                    if (videoQualities != null && !videoQualities.isEmpty()) {
-                        preparePlayer(videoQualities, videoQualities.contains(videoQualityToSelect) ? videoQualityToSelect : null);
+                    cachedSupportedCodec.put("video/av01", false);
+                    ArrayList<Quality> alternatives = Quality.withoutAv1(videoQualities);
+                    if (alternatives != null && !alternatives.isEmpty()) {
+                        videoQualities = alternatives;
+                        preparePlayer(alternatives, alternatives.contains(videoQualityToSelect) ? videoQualityToSelect : null);
                         return;
                     }
                 }
             }
             if (textureView != null && !triedReinit && (cause instanceof MediaCodecRenderer.DecoderInitializationException || cause instanceof SurfaceNotValidException)) {
                 triedReinit = true;
-                if (player != null) {
-                    ViewGroup parent = (ViewGroup) textureView.getParent();
-                    if (parent != null) {
-                        int i = parent.indexOfChild(textureView);
-                        parent.removeView(textureView);
-                        parent.addView(textureView, i);
-                    }
-                    if (workerQueue != null) {
-                        workerQueue.postRunnable(() -> {
-                            if (player != null) {
-                                player.clearVideoTextureView(textureView);
-                                player.setVideoTextureView(textureView);
-                                if (videoQualities != null) {
-                                    preparePlayer(videoQualities, videoQualityToSelect);
-                                } else if (loopingMediaSource) {
-                                    preparePlayerLoop(videoUri, videoType, audioUri, audioType);
-                                } else {
-                                    preparePlayer(videoUri, videoType);
-                                }
-                                play();
-                            }
-                        });
-                    } else {
-                        player.clearVideoTextureView(textureView);
-                        player.setVideoTextureView(textureView);
-                        if (videoQualities != null) {
-                            preparePlayer(videoQualities, videoQualityToSelect);
-                        } else if (loopingMediaSource) {
-                            preparePlayerLoop(videoUri, videoType, audioUri, audioType);
-                        } else {
-                            preparePlayer(videoUri, videoType);
-                        }
-                        play();
-                    }
+                final TextureView failedView = textureView;
+                if (failedView.getParent() instanceof ViewGroup parent) {
+                    int index = parent.indexOfChild(failedView);
+                    parent.removeView(failedView);
+                    parent.addView(failedView, index);
                 }
+                Runnable retry = () -> {
+                    if (player != failedPlayer || failedSource != sourceGeneration || textureView != failedView) return;
+                    failedPlayer.clearVideoTextureView(failedView);
+                    failedPlayer.setVideoTextureView(failedView);
+                    if (videoQualities != null) {
+                        preparePlayer(videoQualities, videoQualityToSelect);
+                    } else if (loopingMediaSource) {
+                        preparePlayerLoop(videoUri, videoType, audioUri, audioType);
+                    } else {
+                        preparePlayer(videoUri, videoType, FileLoader.PRIORITY_HIGH, videoByteOffset);
+                    }
+                    play();
+                };
+                if (workerQueue != null) workerQueue.postRunnable(retry);
+                else retry.run();
             } else if (delegate != null) {
                 delegate.onError(this, error);
             }

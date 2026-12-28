@@ -2524,7 +2524,7 @@ public class SecretMediaViewer implements NotificationCenter.NotificationCenterD
             e.getX() >= playButton.getX() &&
             e.getY() >= playButton.getY() &&
             e.getX() <= playButton.getX() + playButton.getMeasuredWidth() &&
-            e.getX() <= playButton.getX() + playButton.getMeasuredWidth()
+            e.getY() <= playButton.getY() + playButton.getMeasuredHeight()
         )) {
             videoPlayer.setPlayWhenReady(!videoPlayer.getPlayWhenReady());
             if (videoPlayer.getPlayWhenReady()) {

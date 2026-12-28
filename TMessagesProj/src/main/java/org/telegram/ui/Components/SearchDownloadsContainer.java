@@ -137,7 +137,9 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
             if (view instanceof Cell) {
                 SharedDocumentCell cell = ((Cell) view).sharedDocumentCell;
                 MessageObject message = cell.getMessage();
+                if (message == null || message.messageOwner == null) return;
                 TLRPC.Document document = message.getDocument();
+                if (document == null) return;
                 if (cell.isLoaded()) {
                     if (message.isRoundVideo() || message.isVoice()) {
                         MediaController.getInstance().playMessage(message);
@@ -145,19 +147,12 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
                     }
                     boolean openInPhotoViewer = message.canPreviewDocument();
                     if (!openInPhotoViewer) {
-                        boolean noforwards = message.messageOwner != null && message.messageOwner.noforwards;
-                        TLRPC.Chat chatTo = messageObject.messageOwner.peer_id.channel_id != 0 ? MessagesController.getInstance(UserConfig.selectedAccount).getChat(messageObject.messageOwner.peer_id.channel_id) : null;
-                        if (chatTo == null) {
-                            chatTo = messageObject.messageOwner.peer_id.chat_id != 0 ? MessagesController.getInstance(UserConfig.selectedAccount).getChat(messageObject.messageOwner.peer_id.chat_id) : null;
-                        }
-                        if (chatTo != null) {
-                            noforwards = chatTo.noforwards;
-                        }
-                        openInPhotoViewer = openInPhotoViewer || noforwards;
+                        TLRPC.Peer peer = message.messageOwner.peer_id;
+                        long chatId = peer == null ? 0 : peer.channel_id != 0 ? peer.channel_id : peer.chat_id;
+                        TLRPC.Chat chatTo = chatId == 0 ? null : MessagesController.getInstance(currentAccount).getChat(chatId);
+                        openInPhotoViewer = message.messageOwner.noforwards || chatTo != null && chatTo.noforwards;
                     }
                     if (openInPhotoViewer) {
-                        PhotoViewer.getInstance().setParentActivity(parentFragment);
-
                         ArrayList<MessageObject> documents = new ArrayList<>();
                         documents.add(message);
                         PhotoViewer.getInstance().setParentActivity(parentFragment);
@@ -167,11 +162,11 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
                     AndroidUtilities.openDocument(message, parentActivity, parentFragment);
                 } else if (!cell.isLoading()) {
                     messageObject.putInDownloadsStore = true;
-                    AccountInstance.getInstance(UserConfig.selectedAccount).getFileLoader().loadFile(document, messageObject, FileLoader.PRIORITY_LOW, 0);
+                    AccountInstance.getInstance(currentAccount).getFileLoader().loadFile(document, messageObject, FileLoader.PRIORITY_LOW, 0);
                     cell.updateFileExistIcon(true);
                     DownloadController.getInstance(currentAccount).updateFilesLoadingPriority();
                 } else {
-                    AccountInstance.getInstance(UserConfig.selectedAccount).getFileLoader().cancelLoadFile(document);
+                    AccountInstance.getInstance(currentAccount).getFileLoader().cancelLoadFile(document);
                     cell.updateFileExistIcon(true);
                 }
                 update(true);
@@ -554,9 +549,9 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
                                 for (int i = 0; i < currentLoadingFiles.size(); i++) {
                                     MessageObject messageObject = currentLoadingFiles.get(i);
                                     if (hasCurrentDownload) {
-                                        AccountInstance.getInstance(UserConfig.selectedAccount).getFileLoader().cancelLoadFile(messageObject.getDocument());
+                                        AccountInstance.getInstance(currentAccount).getFileLoader().cancelLoadFile(messageObject.getDocument());
                                     } else {
-                                        AccountInstance.getInstance(UserConfig.selectedAccount).getFileLoader().loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_LOW, 0);
+                                        AccountInstance.getInstance(currentAccount).getFileLoader().loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_LOW, 0);
                                         DownloadController.getInstance(currentAccount).updateFilesLoadingPriority();
                                     }
                                 }
@@ -770,7 +765,7 @@ public class SearchDownloadsContainer extends FrameLayout implements Notificatio
                 if (FileLoader.getInstance(currentAccount).checkLoadCaughtPremiumFloodWait(messageObject.getFileName())) {
                     showPremiumFloodWaitBulletin(false);
                     return;
-                } else if (FileLoader.getInstance(currentAccount).checkLoadCaughtPremiumFloodWait(messageObject.getFileName())) {
+                } else if (messageObject.messageOwner != null && FileLoader.getInstance(currentAccount).checkUploadCaughtPremiumFloodWait(messageObject.messageOwner.attachPath)) {
                     showPremiumFloodWaitBulletin(true);
                     return;
                 }

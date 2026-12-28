@@ -1,7 +1,9 @@
 package org.telegram.messenger.camera;
 
+import android.Manifest;
 import android.annotation.TargetApi;
 import android.content.Context;
+import android.content.pm.PackageManager;
 import android.graphics.ImageFormat;
 import android.graphics.Rect;
 import android.graphics.SurfaceTexture;
@@ -29,6 +31,7 @@ import android.view.WindowManager;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.RequiresApi;
+import androidx.annotation.RequiresPermission;
 
 import org.telegram.messenger.AndroidUtilities;
 import org.telegram.messenger.ApplicationLoader;
@@ -52,7 +55,7 @@ public class Camera2Session {
 
     private boolean isError;
     private boolean isSuccess;
-    private boolean isClosed;
+    private volatile boolean isClosed;
 
     private final CameraManager cameraManager;
     private final boolean isFront;
@@ -82,6 +85,7 @@ public class Camera2Session {
 
     public static Camera2Session create(boolean front, int viewWidth, int viewHeight) {
         final Context context = ApplicationLoader.applicationContext;
+        if (context.checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) return null;
         final CameraManager cameraManager = (CameraManager) context.getSystemService(Context.CAMERA_SERVICE);
 
         float bestAspectRatio = 0;
@@ -125,6 +129,7 @@ public class Camera2Session {
         return new Camera2Session(context, front, cameraId, bestSize);
     }
 
+    @RequiresPermission(Manifest.permission.CAMERA)
     private Camera2Session(Context context, boolean isFront, String cameraId, Size size) {
         thread = new HandlerThread("tg_camera2");
         thread.start();
@@ -133,6 +138,10 @@ public class Camera2Session {
         cameraStateCallback = new CameraDevice.StateCallback() {
             @Override
             public void onOpened(@NonNull CameraDevice camera) {
+                if (isClosed) {
+                    camera.close();
+                    return;
+                }
                 Camera2Session.this.cameraDevice = camera;
                 Camera2Session.this.lastTime = System.currentTimeMillis();
                 FileLog.d("Camera2Session camera #" + cameraId + " opened");
@@ -141,13 +150,16 @@ public class Camera2Session {
 
             @Override
             public void onDisconnected(@NonNull CameraDevice camera) {
-                Camera2Session.this.cameraDevice = camera;
+                camera.close();
+                Camera2Session.this.cameraDevice = null;
+                AndroidUtilities.runOnUIThread(() -> isError = true);
                 FileLog.d("Camera2Session camera #" + cameraId + " disconnected");
             }
 
             @Override
             public void onError(@NonNull CameraDevice camera, int error) {
-                Camera2Session.this.cameraDevice = camera;
+                camera.close();
+                Camera2Session.this.cameraDevice = null;
                 FileLog.e("Camera2Session camera #" + cameraId + " received " + error + " error");
                 AndroidUtilities.runOnUIThread(() -> {
                     isError = true;
@@ -158,12 +170,17 @@ public class Camera2Session {
         captureStateCallback = new CameraCaptureSession.StateCallback() {
             @Override
             public void onConfigured(@NonNull CameraCaptureSession session) {
+                if (isClosed || cameraDevice == null) {
+                    session.close();
+                    return;
+                }
                 captureSession = session;
                 FileLog.e("Camera2Session camera #" + cameraId + " capture session configured");
                 Camera2Session.this.lastTime = System.currentTimeMillis();
                 try {
                     updateCaptureRequest();
                     AndroidUtilities.runOnUIThread(() -> {
+                        if (isClosed || isError) return;
                         isSuccess = true;
                         if (doneCallback != null) {
                             doneCallback.run();
@@ -177,7 +194,7 @@ public class Camera2Session {
 
             @Override
             public void onConfigureFailed(@NonNull CameraCaptureSession session) {
-                captureSession = session;
+                session.close();
                 FileLog.e("Camera2Session camera #" + cameraId + " capture session failed to configure");
                 AndroidUtilities.runOnUIThread(() -> {
                     isError = true;
@@ -227,7 +244,7 @@ public class Camera2Session {
 
     private boolean opened = false;
     private void checkOpen() {
-        if (opened) return;
+        if (opened || isClosed) return;
         if (surfaceTexture == null || cameraDevice == null) return;
         opened = true;
 

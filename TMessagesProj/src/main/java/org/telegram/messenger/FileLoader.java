@@ -18,7 +18,6 @@ import org.telegram.tgnet.tl.TL_stories;
 import org.telegram.ui.LaunchActivity;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.ByteBuffer;
@@ -1200,7 +1199,14 @@ public class FileLoader extends BaseController {
         };
         if (Thread.currentThread() == fileLoaderQueue) {
             load.run();
-        } else if (!fileLoaderQueue.postRunnable(load) || !awaitFileLoadOperation(semaphore, stream instanceof AnimatedFileDrawableStream)) {
+        } else if (!fileLoaderQueue.postRunnable(load)) {
+            return null;
+        } else if (!awaitFileLoadOperation(semaphore, stream instanceof AnimatedFileDrawableStream)) {
+            // The queued load can still register a listener after its caller has given up.
+            // Remove it on the same queue, after registration has been scheduled.
+            fileLoaderQueue.postRunnable(() -> {
+                if (result[0] != null) result[0].removeStreamListener(stream);
+            });
             return null;
         }
         return result[0];
@@ -1818,20 +1824,7 @@ public class FileLoader extends BaseController {
     }
 
     public static boolean copyFile(InputStream sourceFile, File destFile, int maxSize) throws IOException {
-        FileOutputStream out = new FileOutputStream(destFile);
-        byte[] buf = new byte[4096];
-        int len;
-        int totalLen = 0;
-        while ((len = sourceFile.read(buf)) > 0) {
-            Thread.yield();
-            out.write(buf, 0, len);
-            totalLen += len;
-            if (maxSize > 0 && totalLen >= maxSize) {
-                break;
-            }
-        }
-        out.getFD().sync();
-        out.close();
+        DownloadFileMover.copyLimited(sourceFile, destFile, maxSize);
         return true;
     }
 

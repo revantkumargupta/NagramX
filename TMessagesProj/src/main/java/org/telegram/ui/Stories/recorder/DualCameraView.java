@@ -199,7 +199,7 @@ public class DualCameraView extends CameraView {
 
             float w = getMeasuredWidth() * .43f;
             float h = getMeasuredHeight() * .43f;
-            float px = Math.min(getMeasuredWidth(), getMeasuredWidth()) * .025f;
+            float px = Math.min(getMeasuredWidth(), getMeasuredHeight()) * .025f;
             float py = px * 2;
 
             matrix.postScale(w / getMeasuredWidth(), h / getMeasuredHeight());

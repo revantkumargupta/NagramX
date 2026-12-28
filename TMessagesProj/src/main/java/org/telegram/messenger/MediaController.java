@@ -110,6 +110,7 @@ import org.telegram.ui.Adapters.FiltersView;
 import org.telegram.ui.CastSync;
 import org.telegram.ui.ChatActivity;
 import org.telegram.ui.Components.AudioPlayerAlert;
+import org.telegram.ui.Components.BulletinFactory;
 import org.telegram.ui.Components.EmbedBottomSheet;
 import org.telegram.ui.Components.PermissionRequest;
 import org.telegram.ui.Components.PhotoFilterView;
@@ -121,7 +122,6 @@ import org.telegram.ui.LaunchActivity;
 import org.telegram.ui.PhotoViewer;
 import org.telegram.utils.gallery.GalleryAlbum;
 import org.telegram.utils.gallery.GalleryStore;
-import org.telegram.ui.Stories.DarkThemeResourceProvider;
 import org.telegram.ui.Stories.recorder.StoryEntry;
 
 import java.io.File;
@@ -135,7 +135,6 @@ import java.lang.reflect.Method;
 import java.net.URLEncoder;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -143,7 +142,9 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntConsumer;
 
 import tw.nekomimi.nekogram.NekoConfig;
 import tw.nekomimi.nekogram.SaveToDownloadReceiver;
@@ -3067,9 +3068,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         if (audioPlayer != null || videoPlayer != null) {
             if (audioPlayer != null) {
                 if (reporter != null) {
-                        reporter.destroy();
-                        reporter = null;
-                    }try {
+                    reporter.destroy();
+                    reporter = null;
+                }
+                try {
                     audioPlayer.releasePlayer(true);
                 } catch (Exception e) {
                     FileLog.e(e);
@@ -3077,6 +3079,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 audioPlayer = null;
                 Theme.unrefAudioVisualizeDrawable(playingMessageObject);
             } else {
+                hideRoundFrame();
                 currentAspectRatioFrameLayout = null;
                 currentTextureViewContainer = null;
                 currentAspectRatioFrameLayoutReady = false;
@@ -5043,12 +5046,12 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 recordDialogId = dialogId;
                 recordMonoForumPeerId = monoForumPeerId;
                 recordMonoForumSuggestionParams = suggestionParams;
-                recordTopicId = replyToTopMsg == null ? 0 : MessageObject.getTopicId(recordingCurrentAccount, replyToTopMsg.messageOwner, false);
+                recordTopicId = replyToTopMsg == null ? 0 : MessageObject.getTopicId(currentAccount, replyToTopMsg.messageOwner, false);
                 recordingCurrentAccount = currentAccount;
                 recordReplyingMsg = replyToMsg;
                 recordReplyingTopMsg = replyToTopMsg;
                 recordReplyingStory = replyStory;
-                recordSendMessageChatArguments = recordSendMessageChatArguments;
+                recordSendMessageChatArguments = sendMessageChatArguments;
             } catch (Exception e) {
                 FileLog.e(e);
                 recordingAudio = null;
@@ -5376,7 +5379,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 recordDialogId = dialogId;
                 recordMonoForumPeerId = monoForumPeerId;
                 recordMonoForumSuggestionParams = suggestionParams;
-                recordTopicId = replyToTopMsg == null ? 0 : MessageObject.getTopicId(recordingCurrentAccount, replyToTopMsg.messageOwner, false);
+                recordTopicId = replyToTopMsg == null ? 0 : MessageObject.getTopicId(currentAccount, replyToTopMsg.messageOwner, false);
                 recordingCurrentAccount = currentAccount;
                 recordReplyingMsg = replyToMsg;
                 recordReplyingTopMsg = replyToTopMsg;
@@ -5637,194 +5640,157 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
     private static class MediaLoader implements NotificationCenter.NotificationCenterDelegate {
 
-        private AccountInstance currentAccount;
-        private AlertDialog progressDialog;
-        private ArrayList<MessageObject> messageObjects;
-        private HashMap<String, MessageObject> loadingMessageObjects = new HashMap<>();
-        private float finishedProgress;
-        private boolean cancelled;
+        private final AccountInstance currentAccount;
+        private final ArrayList<MessageObject> messageObjects;
+        private final MediaFileExport.PendingFiles pending = new MediaFileExport.PendingFiles();
+        private volatile float finishedProgress;
         private boolean finished;
         private int copiedFiles;
-        private CountDownLatch waitingForFile;
-        private MessagesStorage.IntCallback onFinishRunnable;
-        private boolean isMusic;
+        private final MessagesStorage.IntCallback onFinishRunnable;
 
         private final int notificationId;
 
-        public MediaLoader(Context context, AccountInstance accountInstance, ArrayList<MessageObject> messages, MessagesStorage.IntCallback onFinish) {
+        private final MediaFileExport.Gallery gallery;
+
+        MediaLoader(AccountInstance accountInstance, List<MessageObject> messages, MediaFileExport.Gallery gallery, MessagesStorage.IntCallback onFinish) {
+            this.gallery = gallery;
             notificationId = SaveToDownloadReceiver.createNotificationId();
             currentAccount = accountInstance;
-            messageObjects = messages;
+            messageObjects = new ArrayList<>(messages);
             onFinishRunnable = onFinish;
-            isMusic = messages.get(0).isMusic();
             currentAccount.getNotificationCenter().addObserver(this, NotificationCenter.fileLoaded);
             currentAccount.getNotificationCenter().addObserver(this, NotificationCenter.fileLoadProgressChanged);
             currentAccount.getNotificationCenter().addObserver(this, NotificationCenter.fileLoadFailed);
-            final Theme.ResourcesProvider resourcesProvider = PhotoViewer.getInstance().isVisible() ? new DarkThemeResourceProvider() : null;
-            progressDialog = new AlertDialog(context, AlertDialog.ALERT_TYPE_LOADING, resourcesProvider);
-            progressDialog.setMessage(LocaleController.getString(R.string.Loading));
-            progressDialog.setCancelable(true);
-            progressDialog.setCancelDialog(true);
-            progressDialog.setOnCancelListener(d -> {
-                cancelled = true;
-            });
         }
 
         public void start(Context context) {
             AndroidUtilities.runOnUIThread(() -> {
-                if (!finished) {
-                    SaveToDownloadReceiver.showNotification(context, notificationId, messageObjects.size(), () -> cancelled = true);
+                if (!finished && !pending.isCancelled()) {
+                    SaveToDownloadReceiver.showNotification(context, notificationId, messageObjects.size(), gallery != null, pending::cancel);
                 }
             }, 250);
 
             new Thread(() -> {
                 try {
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        for (int b = 0, N = messageObjects.size(); b < N; b++) {
-                            MessageObject message = messageObjects.get(b);
-                            if (processLivePhotoMessage(message)) {
-                                continue;
+                    for (MessageObject message : messageObjects) {
+                        if (pending.isCancelled()) break;
+                        if (message == null || message.messageOwner == null) continue;
+                        try {
+                            if (gallery != null) {
+                                saveToGallery(message);
+                            } else if (!processLivePhotoMessage(message)) {
+                                saveDocument(message);
                             }
-                            String path = message.messageOwner.attachPath;
-                            TLRPC.Document document = message.getDocument();
-                            if (message.qualityToSave != null) {
-                                document = message.qualityToSave;
-                                path = null;
-                            }
-                            String name = FileLoader.getDocumentFileName(document);
-                            if (path != null && path.length() > 0) {
-                                File temp = new File(path);
-                                if (!temp.exists()) {
-                                    path = null;
-                                }
-                            }
-                            if (TextUtils.isEmpty(path)) {
-                                final FileLoader fileLoader = FileLoader.getInstance(currentAccount.getCurrentAccount());
-                                final TLRPC.MessageMedia media = MessageObject.getMedia(message);
-                                File file = null;
-                                if (message.qualityToSave != null) {
-                                    file = fileLoader.getPathToAttach(message.qualityToSave, null, false, true);
-                                } else {
-                                    file = fileLoader.getPathToMessage(message.messageOwner, true);
-                                    if (media instanceof TLRPC.TL_messageMediaDocument) {
-                                        final TLRPC.TL_messageMediaDocument mediaDocument = (TLRPC.TL_messageMediaDocument) media;
-                                        if (!mediaDocument.alt_documents.isEmpty()) {
-                                            file = fileLoader.getPathToAttach(mediaDocument.alt_documents.get(0), null, false, true);
-                                        }
-                                    }
-                                }
-                                path = file.toString();
-                            }
-                            File sourceFile = new File(path);
-                            if (!sourceFile.exists()) {
-                                waitingForFile = new CountDownLatch(1);
-                                addMessageToLoad(message);
-                                waitingForFile.await();
-                            }
-                            if (cancelled) {
-                                break;
-                            }
-                            if (!sourceFile.exists()) {
-                                sourceFile = FileLoader.getInstance(currentAccount.getCurrentAccount()).getPathToMessage(message.messageOwner);
-                                FileLog.d("saving file: correcting path from " + path + " to " + (sourceFile == null ? null : sourceFile.getAbsolutePath()));
-                            }
-                            if (sourceFile != null && sourceFile.exists()) {
-                                saveFileInternal(isMusic ? 3 : 2, sourceFile, name, message);
-                                copiedFiles++;
-                            }
+                        } catch (InterruptedException e) {
+                            Thread.currentThread().interrupt();
+                            break;
+                        } catch (Exception e) {
+                            FileLog.e(e);
                         }
-                    } else {
-                        File dir;
-                        String folderName = NekoConfig.customSavePath.String();
-                        if (messageObjects.get(0) != null && NaConfig.INSTANCE.getSaveToChatSubfolder().Bool()) {
-                            String chatFolderName = ChatsHelper.getChatFolderName(messageObjects.get(0));
-                            folderName = folderName + File.separator + chatFolderName;
-                        }
-                        if (isMusic) {
-                            dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
-                        } else {
-                            dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                        }
-                        if (!TextUtils.isEmpty(folderName)) {
-                            dir = new File(dir, folderName);
-                        }
-                        dir.mkdirs();
-                        for (int b = 0, N = messageObjects.size(); b < N; b++) {
-                            MessageObject message = messageObjects.get(b);
-                            if (processLivePhotoMessage(message)) {
-                                continue;
-                            }
-                            TLRPC.Document document = message.getDocument();
-                            if (message.qualityToSave != null) {
-                                document = message.qualityToSave;
-                            }
-                            String name = FileLoader.getDocumentFileName(document);
-                            File destFile = new File(dir, name);
-                            if (destFile.exists()) {
-                                int idx = name.lastIndexOf('.');
-                                for (int a = 0; a < 10; a++) {
-                                    String newName;
-                                    if (idx != -1) {
-                                        newName = name.substring(0, idx) + "(" + (a + 1) + ")" + name.substring(idx);
-                                    } else {
-                                        newName = name + "(" + (a + 1) + ")";
-                                    }
-                                    destFile = new File(dir, newName);
-                                    if (!destFile.exists()) {
-                                        break;
-                                    }
-                                }
-                            }
-                            if (!destFile.exists()) {
-                                destFile.createNewFile();
-                            }
-                            String path = message.messageOwner.attachPath;
-                            if (message.qualityToSave != null) {
-                                path = null;
-                            }
-                            if (path != null && path.length() > 0) {
-                                File temp = new File(path);
-                                if (!temp.exists()) {
-                                    path = null;
-                                }
-                            }
-                            File sourceFile;
-                            if (message.qualityToSave != null) {
-                                sourceFile = FileLoader.getInstance(currentAccount.getCurrentAccount()).getPathToAttach(message.qualityToSave, null, false, true);
-                            } else {
-                                if (path == null || path.length() == 0) {
-                                    path = FileLoader.getInstance(currentAccount.getCurrentAccount()).getPathToMessage(message.messageOwner).toString();
-                                }
-                                sourceFile = new File(path);
-                            }
-                            if (!sourceFile.exists()) {
-                                waitingForFile = new CountDownLatch(1);
-                                addMessageToLoad(message);
-                                waitingForFile.await();
-                            }
-                            if (sourceFile.exists()) {
-                                copyFile(sourceFile, destFile, message.getMimeType());
-                                copiedFiles++;
-                            }
-                        }
+                        finishedProgress += 100.0f / messageObjects.size();
+                        final int progress = (int) finishedProgress;
+                        AndroidUtilities.runOnUIThread(() -> SaveToDownloadReceiver.updateNotification(notificationId, progress));
                     }
-                    checkIfFinished();
-                } catch (Exception e) {
-                    FileLog.e(e);
+                } finally {
+                    finish();
                 }
-
-            }).start();
+            }, "MediaExport").start();
         }
 
-        private void checkIfFinished() {
-            if (!loadingMessageObjects.isEmpty()) {
+        private File findSource(MessageObject message) {
+            FileLoader loader = currentAccount.getFileLoader();
+            if (message.qualityToSave != null) {
+                return loader.getPathToAttach(message.qualityToSave, null, false, true);
+            }
+            if (!TextUtils.isEmpty(message.messageOwner.attachPath)) {
+                File attached = new File(message.messageOwner.attachPath);
+                if (attached.isFile()) return attached;
+            }
+            File source = loader.getPathToMessage(message.messageOwner, true);
+            if (source != null && source.isFile()) return source;
+            source = loader.getPathToMessage(message.messageOwner, true, true);
+            if (source != null && source.isFile()) return source;
+            VideoPlayer.VideoUri cached = message.cachedQuality;
+            if (cached != null && cached.isCached() && !TextUtils.isEmpty(cached.uri.getPath())) {
+                File video = new File(cached.uri.getPath());
+                if (video.isFile()) return video;
+            }
+            TLRPC.MessageMedia media = MessageObject.getMedia(message);
+            if (media instanceof TLRPC.TL_messageMediaDocument && media.alt_documents != null) {
+                for (TLRPC.Document alt : media.alt_documents) {
+                    if (!MessageObject.isVideoDocument(alt)) continue;
+                    File video = loader.getPathToAttach(alt, null, false, true);
+                    if (video != null && video.isFile()) return video;
+                }
+            }
+            return source;
+        }
+
+        // Gallery actions only export local files. Download requests belong to saveDocument.
+        private void saveToGallery(MessageObject message) throws IOException {
+            File source = findSource(message);
+            if (source == null || !source.isFile()) {
+                gallery.missing++;
                 return;
             }
+            if (pending.isCancelled()) return;
+            if (message.isLivePhoto()) {
+                TLRPC.Document clip = MessageObject.getMedia(message).document;
+                if (clip != null) {
+                    FileLoader loader = currentAccount.getFileLoader();
+                    File video = loader.getPathToAttach(clip, false);
+                    if (video == null || !video.isFile()) {
+                        video = loader.getPathToAttach(clip, true);
+                    }
+                    if (video != null && video.isFile()) {
+                        if (exportLivePhoto(source, video, pending::isCancelled) != null) {
+                            gallery.livePhotos++;
+                            copiedFiles++;
+                        }
+                        return;
+                    }
+                }
+            }
+            boolean video = !message.isLivePhoto() && (message.isVideo() || message.isRoundVideo() ||
+                    (message.isGif() && "video/mp4".equalsIgnoreCase(message.getMimeType())));
+            if (exportFile(message, source, video ? 1 : 0, null, null, pending::isCancelled, this::updateProgress) != null) {
+                if (video) gallery.videos++;
+                else gallery.photos++;
+                copiedFiles++;
+            }
+        }
+
+        private void saveDocument(MessageObject message) throws IOException, InterruptedException {
+            boolean isMusic = message.isMusic();
+            TLRPC.Document document = message.qualityToSave != null ? message.qualityToSave : message.getDocument();
+            File source = findSource(message);
+            if (source == null || !source.isFile()) {
+                if (document == null) return;
+                final String key = FileLoader.getAttachFileName(document);
+                requestFile(key, () -> currentAccount.getFileLoader().loadFile(document, message, FileLoader.PRIORITY_HIGH, message.shouldEncryptPhotoOrVideo() ? 2 : 0));
+                pending.await();
+                if (pending.isCancelled()) return;
+                source = findSource(message);
+            }
+            if (source == null || !source.isFile() || pending.isCancelled()) return;
+            String name = FileLoader.getDocumentFileName(document);
+            if (TextUtils.isEmpty(name)) name = source.getName();
+            if (exportFile(message, source, isMusic ? 3 : 2, name, message.getMimeType(), pending::isCancelled, this::updateProgress) != null) {
+                copiedFiles++;
+            }
+        }
+
+        private void updateProgress(int percent) {
+            final int progress = (int) (finishedProgress + (float) percent / messageObjects.size());
+            AndroidUtilities.runOnUIThread(() -> SaveToDownloadReceiver.updateNotification(notificationId, progress));
+        }
+
+        private void finish() {
             AndroidUtilities.runOnUIThread(() -> {
                 try {
                     SaveToDownloadReceiver.cancelNotification(notificationId);
                     finished = true;
-                    if (onFinishRunnable != null) {
+                    if (onFinishRunnable != null && (gallery == null || !pending.isCancelled())) {
                         AndroidUtilities.runOnUIThread(() -> onFinishRunnable.run(copiedFiles));
                     }
                 } catch (Exception e) {
@@ -5856,26 +5822,19 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             final boolean needVideo = videoFile == null || !videoFile.exists();
             final int needCount = (needPhoto ? 1 : 0) + (needVideo ? 1 : 0);
             if (needCount > 0) {
-                waitingForFile = new CountDownLatch(needCount);
                 final TLRPC.Photo finalPhoto = media.photo;
                 final TLRPC.Document finalDoc = media.document;
-                AndroidUtilities.runOnUIThread(() -> {
-                    if (needPhoto) {
-                        String fileName = FileLoader.getAttachFileName(photoSize);
-                        loadingMessageObjects.put(fileName, messageObject);
-                        currentAccount.getFileLoader().loadFile(ImageLocation.getForPhoto(photoSize, finalPhoto), messageObject, "jpg", FileLoader.PRIORITY_HIGH, 0);
-                    }
-                    if (needVideo) {
-                        String fileName = FileLoader.getAttachFileName(finalDoc);
-                        loadingMessageObjects.put(fileName, messageObject);
-                        currentAccount.getFileLoader().loadFile(finalDoc, messageObject, FileLoader.PRIORITY_HIGH, 0);
-                    }
-                });
-                waitingForFile.await();
+                if (needPhoto) {
+                    requestFile(FileLoader.getAttachFileName(photoSize), () -> fileLoader.loadFile(
+                            ImageLocation.getForPhoto(photoSize, finalPhoto), messageObject, "jpg", FileLoader.PRIORITY_HIGH, 0));
+                }
+                if (needVideo) {
+                    requestFile(FileLoader.getAttachFileName(finalDoc), () -> fileLoader.loadFile(
+                            finalDoc, messageObject, FileLoader.PRIORITY_HIGH, 0));
+                }
+                pending.await();
             }
-            if (cancelled) {
-                return true;
-            }
+            if (pending.isCancelled()) return true;
             if (photoFile == null || !photoFile.exists()) {
                 photoFile = fileLoader.getPathToAttach(photoSize, null, true, true);
             }
@@ -5890,7 +5849,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             if (TextUtils.isEmpty(coverExt)) {
                 coverExt = "jpg";
             }
-            String coverMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(coverExt.toLowerCase());
+            String coverMime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(coverExt.toLowerCase(Locale.ROOT));
             if (TextUtils.isEmpty(coverMime)) {
                 coverMime = "image/jpeg";
             }
@@ -5903,145 +5862,44 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 cv.put(MediaStore.MediaColumns.RELATIVE_PATH, dirDest + File.separator);
                 cv.put(MediaStore.Downloads.DISPLAY_NAME, filename);
                 cv.put(MediaStore.MediaColumns.MIME_TYPE, outputMime);
-                final Uri dst = ApplicationLoader.applicationContext.getContentResolver().insert(uriToInsert, cv);
-                if (dst != null) {
-                    boolean ok = false;
-                    try (OutputStream os = ApplicationLoader.applicationContext.getContentResolver().openOutputStream(dst)) {
-                        if (os != null) {
-                            writeMotionPhoto(photoFile, videoFile, os, null);
-                            ok = !cancelled;
-                        }
-                    }
-                    if (ok) {
-                        copiedFiles++;
-                    } else {
-                        try {
-                            ApplicationLoader.applicationContext.getContentResolver().delete(dst, null, null);
-                        } catch (Exception ignored) {}
-                    }
-                }
-            } else {
-                final File destDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Telegram");
-                destDir.mkdirs();
-                File destFile = new File(destDir, filename);
-                if (!destFile.exists()) {
-                    destFile.createNewFile();
-                }
-                try (FileOutputStream fos = new FileOutputStream(destFile)) {
-                    writeMotionPhoto(photoFile, videoFile, fos, null);
-                }
-                if (cancelled) {
-                    destFile.delete();
-                } else {
-                    DownloadManager downloadManager = (DownloadManager) ApplicationLoader.applicationContext.getSystemService(Context.DOWNLOAD_SERVICE);
-                    downloadManager.addCompletedDownload(destFile.getName(), destFile.getName(), false, outputMime, destFile.getAbsolutePath(), destFile.length(), true);
+                if (saveMotionPhoto(uriToInsert, cv, photoFile, videoFile, pending::isCancelled) != null) {
                     copiedFiles++;
                 }
-            }
-            finishedProgress += 100.0f / messageObjects.size();
-            final int progress = (int) finishedProgress;
-            AndroidUtilities.runOnUIThread(() -> {
-                try {
-                    progressDialog.setProgress(progress);
-                } catch (Exception e) {
-                    FileLog.e(e);
+            } else {
+                File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Telegram");
+                dir.mkdirs();
+                File destFile = saveMotionPhoto(new File(dir, filename), photoFile, videoFile, pending::isCancelled);
+                if (destFile != null) {
+                    copiedFiles++;
+                    registerDownload(destFile, outputMime);
                 }
-            });
+            }
             return true;
         }
 
-        private void addMessageToLoad(MessageObject messageObject) {
+        private void requestFile(String key, Runnable request) {
+            pending.add(key);
             AndroidUtilities.runOnUIThread(() -> {
-                TLRPC.Document document = messageObject.getDocument();
-                if (messageObject.qualityToSave != null) {
-                    document = messageObject.qualityToSave;
-                }
-                if (document == null) {
-                    return;
-                }
-                String fileName = FileLoader.getAttachFileName(document);
-                loadingMessageObjects.put(fileName, messageObject);
-                currentAccount.getFileLoader().loadFile(document, messageObject, FileLoader.PRIORITY_HIGH, messageObject.shouldEncryptPhotoOrVideo() ? 2 : 0);
-            });
-        }
-
-        private boolean copyFile(File sourceFile, File destFile, String mime) {
-            if (AndroidUtilities.isInternalUri(Uri.fromFile(sourceFile))) {
-                return false;
-            }
-            try (FileInputStream inputStream = new FileInputStream(sourceFile); FileChannel source = inputStream.getChannel(); FileChannel destination = new FileOutputStream(destFile).getChannel()) {
-                long size = source.size();
+                if (!pending.progress(key)) return;
                 try {
-                    @SuppressLint("DiscouragedPrivateApi") Method getInt = FileDescriptor.class.getDeclaredMethod("getInt$");
-                    int fdint = (Integer) getInt.invoke(inputStream.getFD());
-                    if (AndroidUtilities.isInternalUri(fdint)) {
-                        AndroidUtilities.runOnUIThread(() -> SaveToDownloadReceiver.cancelNotification(notificationId));
-                        return false;
-                    }
-                } catch (Throwable e) {
+                    request.run();
+                } catch (RuntimeException e) {
+                    pending.complete(key);
                     FileLog.e(e);
                 }
-                long lastProgress = 0;
-                for (long a = 0; a < size; a += 4096) {
-                    if (cancelled) {
-                        break;
-                    }
-                    destination.transferFrom(source, a, Math.min(4096, size - a));
-                    if (a + 4096 >= size || lastProgress <= SystemClock.elapsedRealtime() - 500) {
-                        lastProgress = SystemClock.elapsedRealtime();
-                        final int progress = (int) (finishedProgress + 100.0f / messageObjects.size() * a / size);
-                        AndroidUtilities.runOnUIThread(() -> SaveToDownloadReceiver.updateNotification(notificationId, progress));
-                    }
-                }
-                if (!cancelled) {
-                    if (isMusic) {
-                        AndroidUtilities.addMediaToGallery(destFile);
-                    } else {
-                        DownloadManager downloadManager = (DownloadManager) ApplicationLoader.applicationContext.getSystemService(Context.DOWNLOAD_SERVICE);
-                        String mimeType = mime;
-                        if (TextUtils.isEmpty(mimeType)) {
-                            MimeTypeMap myMime = MimeTypeMap.getSingleton();
-                            String name = destFile.getName();
-                            int idx = name.lastIndexOf('.');
-                            if (idx != -1) {
-                                String ext = name.substring(idx + 1);
-                                mimeType = myMime.getMimeTypeFromExtension(ext.toLowerCase());
-                                if (TextUtils.isEmpty(mimeType)) {
-                                    mimeType = "text/plain";
-                                }
-                            } else {
-                                mimeType = "text/plain";
-                            }
-                        }
-                        downloadManager.addCompletedDownload(destFile.getName(), destFile.getName(), false, mimeType, destFile.getAbsolutePath(), destFile.length(), true);
-                    }
-                    finishedProgress += 100.0f / messageObjects.size();
-                    final int progress = (int) (finishedProgress);
-                    AndroidUtilities.runOnUIThread(() -> SaveToDownloadReceiver.updateNotification(notificationId, progress));
-                    return true;
-                }
-            } catch (Exception e) {
-                FileLog.e(e);
-            }
-            destFile.delete();
-            return false;
+            });
         }
 
         @Override
         public void didReceivedNotification(int id, int account, Object... args) {
             if (id == NotificationCenter.fileLoaded || id == NotificationCenter.fileLoadFailed) {
-                String fileName = (String) args[0];
-                if (loadingMessageObjects.remove(fileName) != null) {
-                    waitingForFile.countDown();
-                }
+                pending.complete((String) args[0]);
             } else if (id == NotificationCenter.fileLoadProgressChanged) {
                 String fileName = (String) args[0];
-                if (loadingMessageObjects.containsKey(fileName)) {
-                    Long loadedSize = (Long) args[1];
-                    Long totalSize = (Long) args[2];
-                    float loadProgress = loadedSize / (float) totalSize;
-                    final int progress = (int) (finishedProgress + loadProgress / messageObjects.size() * 100);
-                    AndroidUtilities.runOnUIThread(() -> SaveToDownloadReceiver.updateNotification(notificationId, progress));
+                if (pending.progress(fileName)) {
+                    long loadedSize = (Long) args[1];
+                    long totalSize = (Long) args[2];
+                    if (totalSize > 0) updateProgress((int) (100L * loadedSize / totalSize));
                 }
             }
         }
@@ -6051,7 +5909,28 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         if (messageObjects == null || messageObjects.isEmpty()) {
             return;
         }
-        new MediaLoader(context, accountInstance, messageObjects, onSaved).start(context);
+        new MediaLoader(accountInstance, messageObjects, null, onSaved).start(context);
+    }
+
+    public static void saveMessagesToGallery(BaseFragment fragment, List<MessageObject> messages) {
+        Activity activity = fragment.getParentActivity();
+        if (activity == null || messages == null || messages.isEmpty()) return;
+        if ((Build.VERSION.SDK_INT <= 28 || BuildVars.NO_SCOPED_STORAGE) &&
+                activity.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            activity.requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, 4);
+            return;
+        }
+        MediaFileExport.Gallery gallery = new MediaFileExport.Gallery();
+        new MediaLoader(fragment.getAccountInstance(), messages, gallery, count -> {
+            if (fragment.isFinished || fragment.getParentActivity() == null) return;
+            if (count == 0) {
+                int error = gallery.missing > 0 ? R.string.PleaseDownload : R.string.ErrorOccurred;
+                BulletinFactory.of(fragment).createErrorBulletin(LocaleController.getString(error), fragment.getResourceProvider()).show();
+            } else {
+                BulletinFactory.createSaveMediaToGalleryBulletin(fragment, count, gallery.videos > 0,
+                        gallery.photos > 0, gallery.livePhotos > 0).show();
+            }
+        }).start(activity);
     }
 
     public static void saveFile(String fullPath, Context context, final int type, final String name, final String mime) {
@@ -6063,7 +5942,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public static void saveFile(String fullPath, Context context, final int type, final String name, final String mime, final Utilities.Callback<Uri> onSaved, boolean showProgress) {
-        saveFile(null, fullPath, context, type, name, mime, onSaved, true);
+        saveFile(null, fullPath, context, type, name, mime, onSaved, showProgress);
     }
 
     public static void saveFile(MessageObject selectedObject, String fullPath, Context context, final int type, final String name, final String mime) {
@@ -6075,160 +5954,127 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public static void saveFile(MessageObject selectedObject, String fullPath, Context context, final int type, final String name, final String mime, final Utilities.Callback<Uri> onSaved, boolean showProgress) {
-        if (fullPath == null || context == null) {
-            return;
-        }
+        if (TextUtils.isEmpty(fullPath) || context == null) return;
+        File sourceFile = new File(fullPath);
 
-        File file = null;
-        if (!TextUtils.isEmpty(fullPath)) {
-            file = new File(fullPath);
-            if (!file.exists()) {
-                file = null;
-            }
-        }
-
-        if (file == null) {
-            return;
-        }
-
-        final File sourceFile = file;
-        final boolean[] cancelled = new boolean[]{false};
-        if (sourceFile.exists()) {
-
-            int notificationId = SaveToDownloadReceiver.createNotificationId();
-            final boolean[] finished = new boolean[1];
-            if (context != null && type != 0) {
-                try {
-                    final AlertDialog dialog = new AlertDialog(context, AlertDialog.ALERT_TYPE_LOADING);
-                    dialog.setMessage(LocaleController.getString(R.string.Loading));
-                    dialog.setCanceledOnTouchOutside(false);
-                    dialog.setCancelable(true);
-                    dialog.setOnCancelListener(d -> cancelled[0] = true);
-                    AndroidUtilities.runOnUIThread(() -> {
-                        if (!finished[0]) {
-                            SaveToDownloadReceiver.showNotification(context, notificationId, 1, () -> cancelled[0] = true);
-                        }
-                    }, 250);
-                } catch (Exception e) {
-                    FileLog.e(e);
+        AtomicBoolean cancelled = new AtomicBoolean();
+        final boolean notify = showProgress && type != 0;
+        int notificationId = SaveToDownloadReceiver.createNotificationId();
+        final boolean[] finished = new boolean[1];
+        if (notify) {
+            AndroidUtilities.runOnUIThread(() -> {
+                if (!finished[0]) {
+                    SaveToDownloadReceiver.showNotification(context, notificationId, 1, type == 0 || type == 1, () -> cancelled.set(true));
                 }
-            }
+            }, 250);
+        }
 
-            new Thread(() -> {
-                try {
-                    Uri uri;
-                    boolean result = true;
-                    String folderName = NekoConfig.customSavePath.String();
-                    if (selectedObject != null && NaConfig.INSTANCE.getSaveToChatSubfolder().Bool()) {
-                        String chatFolderName = ChatsHelper.getChatFolderName(selectedObject);
-                        folderName = folderName + File.separator + chatFolderName;
-                    }
-                    if (Build.VERSION.SDK_INT >= 29) {
-                        uri = saveFileInternal(type, sourceFile, name, selectedObject);
-                        result = uri != null;
-                    } else {
-                        File destFile;
-                        if (type == 0) {
-                            destFile = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), folderName);
-                            destFile.mkdirs();
-                            destFile = new File(destFile, AndroidUtilities.generateFileName(0, FileLoader.getFileExtension(sourceFile)));
-                        } else if (type == 1) {
-                            destFile = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES), folderName);
-                            destFile.mkdirs();
-                            destFile = new File(destFile, AndroidUtilities.generateFileName(1, FileLoader.getFileExtension(sourceFile)));
-                        } else {
-                            File dir;
-                            if (type == 2) {
-                                dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
-                            } else {
-                                dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC);
-                            }
-                            if (!TextUtils.isEmpty(folderName)) {
-                                dir = new File(dir, folderName);
-                            }
-                            dir.mkdirs();
-                            destFile = new File(dir, name);
-                            if (destFile.exists()) {
-                                int idx = name.lastIndexOf('.');
-                                for (int a = 0; a < 10; a++) {
-                                    String newName;
-                                    if (idx != -1) {
-                                        newName = name.substring(0, idx) + "(" + (a + 1) + ")" + name.substring(idx);
-                                    } else {
-                                        newName = name + "(" + (a + 1) + ")";
-                                    }
-                                    destFile = new File(dir, newName);
-                                    if (!destFile.exists()) {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        if (!destFile.exists()) {
-                            destFile.createNewFile();
-                        }
-                        long lastProgress = System.currentTimeMillis() - 500;
-                        try (FileInputStream inputStream = new FileInputStream(sourceFile); FileChannel source = inputStream.getChannel(); FileChannel destination = new FileOutputStream(destFile).getChannel()) {
-                            long size = source.size();
-                            try {
-                                @SuppressLint("DiscouragedPrivateApi") Method getInt = FileDescriptor.class.getDeclaredMethod("getInt$");
-                                int fdint = (Integer) getInt.invoke(inputStream.getFD());
-                                if (AndroidUtilities.isInternalUri(fdint)) {
-                                    AndroidUtilities.runOnUIThread(() -> SaveToDownloadReceiver.cancelNotification(notificationId));
-                                    return;
-                                }
-                            } catch (Throwable e) {
-                                FileLog.e(e);
-                            }
-                            for (long a = 0; a < size; a += 4096) {
-                                if (cancelled[0]) {
-                                    break;
-                                }
-                                destination.transferFrom(source, a, Math.min(4096, size - a));
-                                //if (finalProgress != null) {
-                                    if (lastProgress <= System.currentTimeMillis() - 500) {
-                                        lastProgress = System.currentTimeMillis();
-                                        final int progress = (int) ((float) a / (float) size * 100);
-                                        AndroidUtilities.runOnUIThread(() -> SaveToDownloadReceiver.updateNotification(notificationId, progress));
-                                    }
-                                //}
-                            }
-                        } catch (Exception e) {
-                            FileLog.e(e);
-                            result = false;
-                        }
-                        if (cancelled[0]) {
-                            destFile.delete();
-                            result = false;
-                        }
-                        if (result) {
-                            if (type == 2) {
-                                DownloadManager downloadManager = (DownloadManager) ApplicationLoader.applicationContext.getSystemService(Context.DOWNLOAD_SERVICE);
-                                downloadManager.addCompletedDownload(destFile.getName(), destFile.getName(), false, mime, destFile.getAbsolutePath(), destFile.length(), true);
-                            } else {
-                                AndroidUtilities.addMediaToGallery(destFile.getAbsoluteFile());
-                            }
-                        }
-                        uri = Uri.fromFile(destFile);
-                    }
-                    if (result && onSaved != null) {
-                        AndroidUtilities.runOnUIThread(() -> onSaved.run(uri));
-                    }
-                } catch (Exception e) {
-                    FileLog.e(e);
+        new Thread(() -> {
+            try {
+                IntConsumer progress = notify ? percent -> AndroidUtilities.runOnUIThread(
+                        () -> SaveToDownloadReceiver.updateNotification(notificationId, percent)) : null;
+                Uri uri = exportFile(selectedObject, sourceFile, type, name, mime, cancelled::get, progress);
+                if (uri != null && onSaved != null) {
+                    AndroidUtilities.runOnUIThread(() -> onSaved.run(uri));
                 }
-                //if (finalProgress != null) {
+            } catch (Exception e) {
+                FileLog.e(e);
+            } finally {
+                if (notify) {
                     AndroidUtilities.runOnUIThread(() -> {
-                        try {
-                            SaveToDownloadReceiver.cancelNotification(notificationId);
-                            finished[0] = true;
-                        } catch (Exception e) {
-                            FileLog.e(e);
-                        }
+                        finished[0] = true;
+                        SaveToDownloadReceiver.cancelNotification(notificationId);
                     });
-                //}
-            }).start();
+                }
+            }
+        }, "MediaExport").start();
+    }
+
+    private static Uri exportFile(MessageObject selectedObject, File sourceFile, int type, String name, String mime,
+                                  BooleanSupplier cancelled, IntConsumer progress) throws IOException {
+        if (!sourceFile.isFile() || cancelled.getAsBoolean()) return null;
+        if (Build.VERSION.SDK_INT >= 29) {
+            return saveFileInternal(type, sourceFile, name, selectedObject, cancelled, progress);
         }
+        String folder = NekoConfig.customSavePath.String();
+        if (selectedObject != null && NaConfig.INSTANCE.getSaveToChatSubfolder().Bool()) {
+            folder += File.separator + ChatsHelper.getChatFolderName(selectedObject);
+        }
+        String directory;
+        String filename = name;
+        if (type == 0 || type == 1) {
+            directory = type == 0 ? Environment.DIRECTORY_PICTURES : Environment.DIRECTORY_MOVIES;
+            filename = AndroidUtilities.generateFileName(type, FileLoader.getFileExtension(sourceFile));
+        } else {
+            directory = type == 2 ? Environment.DIRECTORY_DOWNLOADS : Environment.DIRECTORY_MUSIC;
+            if (TextUtils.isEmpty(filename)) filename = sourceFile.getName();
+        }
+        File dir = Environment.getExternalStoragePublicDirectory(directory);
+        if (!TextUtils.isEmpty(folder)) dir = new File(dir, folder);
+        dir.mkdirs();
+        File destFile = exportToFile(sourceFile, new File(dir, new File(filename).getName()), cancelled, progress);
+        if (destFile == null) return null;
+        if (type == 2) {
+            registerDownload(destFile, mime);
+        } else {
+            AndroidUtilities.addMediaToGallery(destFile.getAbsoluteFile());
+        }
+        return Uri.fromFile(destFile);
+    }
+
+    private static void registerDownload(File file, String mime) {
+        if (TextUtils.isEmpty(mime)) {
+            mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(FileLoader.getFileExtension(file).toLowerCase(Locale.ROOT));
+            if (TextUtils.isEmpty(mime)) mime = "application/octet-stream";
+        }
+        DownloadManager manager = (DownloadManager) ApplicationLoader.applicationContext.getSystemService(Context.DOWNLOAD_SERVICE);
+        if (manager != null) {
+            manager.addCompletedDownload(file.getName(), file.getName(), false, mime, file.getAbsolutePath(), file.length(), true);
+        }
+    }
+
+    private static File exportToFile(File source, File target, BooleanSupplier cancelled, IntConsumer progress) throws IOException {
+        if (cancelled.getAsBoolean() || AndroidUtilities.isInternalUri(Uri.fromFile(source))) return null;
+        try (FileInputStream input = new FileInputStream(source)) {
+            try {
+                @SuppressLint("DiscouragedPrivateApi") Method getInt = FileDescriptor.class.getDeclaredMethod("getInt$");
+                int fd = (Integer) getInt.invoke(input.getFD());
+                if (AndroidUtilities.isInternalUri(fd)) return null;
+            } catch (Throwable e) {
+                FileLog.e(e);
+            }
+            return MediaFileExport.writeFile(target, output ->
+                    MediaFileExport.copy(input, output, input.getChannel().size(), cancelled, progress));
+        }
+    }
+
+    @RequiresApi(29)
+    private static Uri saveToCollection(Uri collection, ContentValues values, MediaFileExport.Writer writer) throws IOException {
+        ContentResolver resolver = ApplicationLoader.applicationContext.getContentResolver();
+        values.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri target = resolver.insert(collection, values);
+        if (target == null) return null;
+        boolean complete = false;
+        try {
+            try (OutputStream output = resolver.openOutputStream(target)) {
+                if (output == null || !writer.write(output)) return null;
+            }
+            ContentValues publish = new ContentValues();
+            publish.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            complete = resolver.update(target, publish, null, null) > 0;
+            return complete ? target : null;
+        } finally {
+            if (!complete) resolver.delete(target, null, null);
+        }
+    }
+
+    @RequiresApi(29)
+    private static Uri saveMotionPhoto(Uri collection, ContentValues values, File photo, File video, BooleanSupplier cancelled) throws IOException {
+        return saveToCollection(collection, values, out -> writeMotionPhoto(photo, video, out, cancelled));
+    }
+
+    private static File saveMotionPhoto(File target, File photo, File video, BooleanSupplier cancelled) throws IOException {
+        return MediaFileExport.writeFile(target, out -> writeMotionPhoto(photo, video, out, cancelled));
     }
 
     public static void saveFile(String fullPath, String liveVideoPath, Context context, final Utilities.Callback<Uri> onSaved) {
@@ -6241,11 +6087,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             saveFile(fullPath, context, 0, null, null, onSaved);
             return;
         }
-        if (AndroidUtilities.isInternalUri(Uri.fromFile(photoFile)) || AndroidUtilities.isInternalUri(Uri.fromFile(videoFile))) {
-            return;
-        }
-
-        final boolean[] cancelled = new boolean[]{false};
+        final AtomicBoolean cancelled = new AtomicBoolean();
         AlertDialog progressDialog = null;
         final boolean[] finished = new boolean[1];
         try {
@@ -6253,7 +6095,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             dialog.setMessage(LocaleController.getString(R.string.Loading));
             dialog.setCanceledOnTouchOutside(false);
             dialog.setCancelable(true);
-            dialog.setOnCancelListener(d -> cancelled[0] = true);
+            dialog.setOnCancelListener(d -> cancelled.set(true));
             AndroidUtilities.runOnUIThread(() -> {
                 if (!finished[0]) {
                     dialog.show();
@@ -6266,58 +6108,13 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         final AlertDialog finalProgress = progressDialog;
 
         new Thread(() -> {
-            Uri savedUri = null;
-            boolean ok = false;
             try {
-                if (Build.VERSION.SDK_INT >= 29) {
-                    final String filename = AndroidUtilities.generateFileName(0, "jpg");
-                    final ContentValues cv = new ContentValues();
-                    final Uri uriToInsert = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
-                    final File dirDest = new File(Environment.DIRECTORY_PICTURES, "Telegram");
-                    cv.put(MediaStore.MediaColumns.RELATIVE_PATH, dirDest + File.separator);
-                    cv.put(MediaStore.Images.Media.DISPLAY_NAME, filename);
-                    cv.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg");
-                    cv.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
-                    final Uri dst = ApplicationLoader.applicationContext.getContentResolver().insert(uriToInsert, cv);
-                    if (dst != null) {
-                        try (OutputStream os = ApplicationLoader.applicationContext.getContentResolver().openOutputStream(dst)) {
-                            if (os != null) {
-                                writeMotionPhoto(photoFile, videoFile, os, cancelled);
-                                ok = !cancelled[0];
-                            }
-                        }
-                        if (ok) {
-                            savedUri = dst;
-                        } else {
-                            try {
-                                ApplicationLoader.applicationContext.getContentResolver().delete(dst, null, null);
-                            } catch (Exception ignored) {}
-                        }
-                    }
-                } else {
-                    final File destDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Telegram");
-                    destDir.mkdirs();
-                    File destFile = new File(destDir, AndroidUtilities.generateFileName(0, "jpg"));
-                    if (!destFile.exists()) {
-                        destFile.createNewFile();
-                    }
-                    try (FileOutputStream fos = new FileOutputStream(destFile)) {
-                        writeMotionPhoto(photoFile, videoFile, fos, cancelled);
-                    }
-                    if (cancelled[0]) {
-                        destFile.delete();
-                    } else {
-                        AndroidUtilities.addMediaToGallery(destFile.getAbsoluteFile());
-                        savedUri = Uri.fromFile(destFile);
-                        ok = true;
-                    }
+                Uri savedUri = exportLivePhoto(photoFile, videoFile, cancelled::get);
+                if (savedUri != null && onSaved != null) {
+                    AndroidUtilities.runOnUIThread(() -> onSaved.run(savedUri));
                 }
             } catch (Exception e) {
                 FileLog.e(e);
-            }
-            if (ok && onSaved != null) {
-                final Uri finalUri = savedUri;
-                AndroidUtilities.runOnUIThread(() -> onSaved.run(finalUri));
             }
             if (finalProgress != null) {
                 AndroidUtilities.runOnUIThread(() -> {
@@ -6335,10 +6132,30 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }).start();
     }
 
-    private static void writeMotionPhoto(File photoFile, File videoFile, OutputStream out, boolean[] cancelled) throws IOException {
+    private static Uri exportLivePhoto(File photoFile, File videoFile, BooleanSupplier cancelled) throws IOException {
+        if (cancelled.getAsBoolean() || AndroidUtilities.isInternalUri(Uri.fromFile(photoFile)) ||
+                AndroidUtilities.isInternalUri(Uri.fromFile(videoFile))) return null;
+        final String filename = AndroidUtilities.generateFileName(0, "jpg");
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/Telegram/");
+            values.put(MediaStore.Images.Media.DISPLAY_NAME, filename);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, "image/jpeg");
+            Uri images = MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY);
+            return saveMotionPhoto(images, values, photoFile, videoFile, cancelled);
+        }
+        File dir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "Telegram");
+        dir.mkdirs();
+        File saved = saveMotionPhoto(new File(dir, filename), photoFile, videoFile, cancelled);
+        if (saved == null) return null;
+        AndroidUtilities.addMediaToGallery(saved.getAbsoluteFile());
+        return Uri.fromFile(saved);
+    }
+
+    private static boolean writeMotionPhoto(File photoFile, File videoFile, OutputStream out, BooleanSupplier cancelled) throws IOException {
         final long videoLength = videoFile.length();
         final String xmp = buildMotionPhotoXmp(videoLength);
-        final byte[] xmpHeader = "http://ns.adobe.com/xap/1.0/ ".getBytes("UTF-8");
+        final byte[] xmpHeader = "http://ns.adobe.com/xap/1.0/\0".getBytes("UTF-8");
         final byte[] xmpBytes = xmp.getBytes("UTF-8");
         final int segLen = xmpHeader.length + xmpBytes.length + 2;
         if (segLen > 65535) {
@@ -6359,25 +6176,15 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             out.write(segLen & 0xFF);
             out.write(xmpHeader);
             out.write(xmpBytes);
-            final byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = pis.read(buf)) > 0) {
-                if (cancelled != null && cancelled[0]) return;
-                out.write(buf, 0, n);
-            }
+            if (!MediaFileExport.copy(pis, out, pis.getChannel().size() - 2, cancelled, null)) return false;
         }
         try (FileInputStream vis = new FileInputStream(videoFile)) {
-            final byte[] buf = new byte[64 * 1024];
-            int n;
-            while ((n = vis.read(buf)) > 0) {
-                if (cancelled != null && cancelled[0]) return;
-                out.write(buf, 0, n);
-            }
+            return MediaFileExport.copy(vis, out, videoLength, cancelled, null);
         }
     }
 
     private static String buildMotionPhotoXmp(long videoLength) {
-        return "<?xpacket begin=\"﻿\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>" +
+        return "<?xpacket begin=\"\uFEFF\" id=\"W5M0MpCehiHzreSzNTczkc9d\"?>" +
                 "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">" +
                 "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">" +
                 "<rdf:Description rdf:about=\"\" " +
@@ -6403,14 +6210,16 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 "<?xpacket end=\"w\"?>";
     }
 
-    private static Uri saveFileInternal(int type, File sourceFile, String filename, MessageObject messageObject) {
+    @RequiresApi(29)
+    private static Uri saveFileInternal(int type, File sourceFile, String filename, MessageObject messageObject,
+                                        BooleanSupplier cancelled, IntConsumer progress) {
         try {
             int selectedType = type;
             ContentValues contentValues = new ContentValues();
             String extension = FileLoader.getFileExtension(sourceFile);
             String mimeType = null;
             if (extension != null) {
-                mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension);
+                mimeType = MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension.toLowerCase(Locale.ROOT));
             }
             Uri uriToInsert = null;
             if ((type == 0 || type == 1) && mimeType != null) {
@@ -6463,14 +6272,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
             contentValues.put(MediaStore.MediaColumns.MIME_TYPE, mimeType);
 
-            Uri dstUri = ApplicationLoader.applicationContext.getContentResolver().insert(uriToInsert, contentValues);
-            if (dstUri != null) {
-                FileInputStream fileInputStream = new FileInputStream(sourceFile);
-                OutputStream outputStream = ApplicationLoader.applicationContext.getContentResolver().openOutputStream(dstUri);
-                AndroidUtilities.copyFile(fileInputStream, outputStream);
-                fileInputStream.close();
+            try (FileInputStream input = new FileInputStream(sourceFile)) {
+                long size = input.getChannel().size();
+                return saveToCollection(uriToInsert, contentValues, output ->
+                        MediaFileExport.copy(input, output, size, cancelled, progress));
             }
-            return dstUri;
         } catch (Exception e) {
             FileLog.e(e);
             return null;
@@ -6579,17 +6385,19 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
         try {
             String result = null;
-            if (uri.getScheme().equals("content")) {
+            if ("content".equals(uri.getScheme())) {
                 try (Cursor cursor = ApplicationLoader.applicationContext.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-                    if (cursor.moveToFirst()) {
-                        result = cursor.getString(cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME));
+                    if (cursor != null && cursor.moveToFirst()) {
+                        int index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME);
+                        if (index >= 0) result = cursor.getString(index);
                     }
                 } catch (Exception e) {
                     FileLog.e(e);
                 }
             }
-            if (result == null) {
+            if (TextUtils.isEmpty(result)) {
                 result = uri.getPath();
+                if (result == null) return "";
                 int cut = result.lastIndexOf('/');
                 if (cut != -1) {
                     result = result.substring(cut + 1);

@@ -266,7 +266,7 @@ public class FileLoadOperation {
     private ArrayList<RequestInfo> cancelledRequestInfos;
     private ArrayList<RequestInfo> delayedRequestInfos;
 
-    private File cacheFileTemp;
+    private volatile File cacheFileTemp;
     private File cacheFileGzipTemp;
     private File cacheFileFinal;
     private File cacheIvTemp;
@@ -1624,15 +1624,19 @@ public class FileLoadOperation {
                 if (cacheFileTempLocal != null) {
                     if (ungzip) {
                         try {
-                            GZIPInputStream gzipInputStream = new GZIPInputStream(new FileInputStream(cacheFileTempLocal));
-                            FileLoader.copyFile(gzipInputStream, cacheFileGzipTemp, 1024 * 1024 * 2);
-                            gzipInputStream.close();
+                            try (FileInputStream input = new FileInputStream(cacheFileTempLocal);
+                                 GZIPInputStream gzip = new GZIPInputStream(input)) {
+                                FileLoader.copyFile(gzip, cacheFileGzipTemp, 1024 * 1024 * 2);
+                            }
+                            cacheFileTemp = cacheFileGzipTemp;
                             cacheFileTempLocal.delete();
                             cacheFileTempLocal = cacheFileGzipTemp;
                             ungzip = false;
                         } catch (ZipException zipException) {
+                            cacheFileGzipTemp.delete();
                             ungzip = false;
                         } catch (Throwable e) {
+                            cacheFileGzipTemp.delete();
                             FileLog.e(e, !AndroidUtilities.isFilNotFoundException(e));
                             if (BuildVars.LOGS_ENABLED) {
                                 FileLog.e("unable to ungzip temp = " + cacheFileTempFinal + " to final = " + cacheFileFinal);
@@ -1641,54 +1645,36 @@ public class FileLoadOperation {
                     }
                     if (!ungzip) {
                         boolean renameResult;
-                        if (parentObject instanceof TLRPC.TL_theme) {
-                            try {
-                                renameResult = AndroidUtilities.copyFile(cacheFileTempLocal, cacheFileFinal);
-                            } catch (Exception e) {
-                                renameResult = false;
-                                FileLog.e(e);
-                            }
-                        } else {
-                            try {
-                                if (pathSaveData != null) {
-                                    synchronized (lockObject) {
-                                        cacheFileFinal = new File(storePath, storeFileName);
-                                        int count = 1;
-                                        while (cacheFileFinal.exists()) {
-                                            int lastDotIndex = storeFileName.lastIndexOf('.');
-                                            String newFileName;
-                                            if (lastDotIndex > 0) {
-                                                newFileName = storeFileName.substring(0, lastDotIndex) + " (" + count + ")" + storeFileName.substring(lastDotIndex);
-                                            } else {
-                                                newFileName = storeFileName + " (" + count + ")";
-                                            }
-                                            cacheFileFinal = new File(storePath, newFileName);
-                                            count++;
+                        boolean keepSource = parentObject instanceof TLRPC.TL_theme;
+                        try {
+                            if (!keepSource && pathSaveData != null) {
+                                synchronized (lockObject) {
+                                    cacheFileFinal = new File(storePath, storeFileName);
+                                    int count = 1;
+                                    while (cacheFileFinal.exists()) {
+                                        int lastDotIndex = storeFileName.lastIndexOf('.');
+                                        String newFileName;
+                                        if (lastDotIndex > 0) {
+                                            newFileName = storeFileName.substring(0, lastDotIndex) + " (" + count + ")" + storeFileName.substring(lastDotIndex);
+                                        } else {
+                                            newFileName = storeFileName + " (" + count + ")";
                                         }
+                                        cacheFileFinal = new File(storePath, newFileName);
+                                        count++;
                                     }
                                 }
-                                renameResult = cacheFileTempLocal.renameTo(cacheFileFinal);
-                            } catch (Exception e) {
-                                renameResult = false;
-                                FileLog.e(e);
                             }
-                        }
-                        if (!renameResult && renameRetryCount == 3) {
-                            try {
-                                renameResult = AndroidUtilities.copyFile(cacheFileTempLocal, cacheFileFinal);
-                                if (renameResult) {
-                                    cacheFileFinal.delete();
-                                }
-                            } catch (Throwable e) {
-                                FileLog.e(e);
-                            }
+                            renameResult = DownloadFileMover.finish(cacheFileTempLocal, cacheFileFinal, keepSource, renameRetryCount);
+                        } catch (Exception e) {
+                            renameResult = false;
+                            FileLog.e(e);
                         }
                         if (!renameResult) {
                             if (BuildVars.LOGS_ENABLED) {
                                 FileLog.e("unable to rename temp = " + cacheFileTempLocal + " to final = " + cacheFileFinal + " retry = " + renameRetryCount);
                             }
                             renameRetryCount++;
-                            if (renameRetryCount < 3) {
+                            if (renameRetryCount < DownloadFileMover.MAX_ATTEMPTS) {
                                 state = stateDownloading;
                                 Utilities.stageQueue.postRunnable(() -> {
                                     try {

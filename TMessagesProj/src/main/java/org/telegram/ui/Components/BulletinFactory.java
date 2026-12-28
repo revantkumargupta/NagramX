@@ -1296,6 +1296,17 @@ public final class BulletinFactory {
 
     @CheckResult
     public static Bulletin createSaveMediaToGalleryBulletin(FrameLayout containerLayout, int amount, boolean hasVideo, boolean hasPhoto, boolean hasLivePhoto, int backgroundColor, int textColor) {
+        FileType type = galleryFileType(amount, hasVideo, hasPhoto, hasLivePhoto);
+        return of(containerLayout, null).createDownloadBulletin(type, amount, backgroundColor, textColor);
+    }
+
+    @CheckResult
+    public static Bulletin createSaveMediaToGalleryBulletin(BaseFragment fragment, int amount, boolean hasVideo, boolean hasPhoto, boolean hasLivePhoto) {
+        FileType type = galleryFileType(amount, hasVideo, hasPhoto, hasLivePhoto);
+        return of(fragment).createDownloadBulletin(type, amount, fragment.getResourceProvider());
+    }
+
+    private static FileType galleryFileType(int amount, boolean hasVideo, boolean hasPhoto, boolean hasLivePhoto) {
         final int kinds = (hasVideo ? 1 : 0) + (hasPhoto ? 1 : 0) + (hasLivePhoto ? 1 : 0);
         final FileType ft;
         if (kinds > 1) {
@@ -1307,7 +1318,7 @@ public final class BulletinFactory {
         } else {
             ft = amount > 1 ? FileType.PHOTOS : FileType.PHOTO;
         }
-        return of(containerLayout, null).createDownloadBulletin(ft, amount, backgroundColor, textColor);
+        return ft;
     }
 
     @CheckResult

@@ -1941,7 +1941,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             public float getProgress() {
                 if (currentMessageObject.isMusic()) {
                     return seekBar.getProgress();
-                } else if (currentMessageObject.isVoice() || currentMessageObject.isRoundVideo()) {
+                } else if (currentMessageObject.isVoice()) {
                     if (useSeekBarWaveform) {
                         return seekBarWaveform.getProgress();
                     } else {
@@ -1958,7 +1958,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
             public void setProgress(float progress) {
                 if (currentMessageObject.isMusic()) {
                     seekBar.setProgress(progress);
-                } else if (currentMessageObject.isVoice() || currentMessageObject.isRoundVideo()) {
+                } else if (currentMessageObject.isVoice()) {
                     if (useSeekBarWaveform) {
                         seekBarWaveform.setProgress(progress);
                     } else {
@@ -7914,7 +7914,7 @@ public class ChatMessageCell extends BaseCell implements SeekBar.SeekBarDelegate
                                     TLRPC.DocumentAttribute attribute = document.attributes.get(a);
                                     if (attribute instanceof TLRPC.TL_documentAttributeVideo) {
                                         if (currentPhotoObject instanceof TLRPC.TL_photoStrippedSize) {
-                                            float scale = Math.max(attribute.w, attribute.w) / 50.0f;
+                                            float scale = Math.max(1, Math.max(attribute.w, attribute.h)) / 50.0f;
                                             currentPhotoObject.w = (int) (attribute.w / scale);
                                             currentPhotoObject.h = (int) (attribute.h / scale);
                                         } else {

@@ -268,7 +268,7 @@ public class FileStreamLoadOperation implements DataSource, FileLoadOperationStr
         String attachFileName = FileLoader.getAttachFileName(document);
         File file = FileLoader.getInstance(currentAccount).getPathToAttach(document);
 
-        if (file != null && file.exists()) {
+        if (file != null && file.isFile() && file.length() > 0) {
             return Uri.fromFile(file);
         }
         try {
