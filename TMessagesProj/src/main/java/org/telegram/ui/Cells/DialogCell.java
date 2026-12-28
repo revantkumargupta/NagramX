@@ -296,22 +296,16 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         message = messageObject;
         isDialogCell = false;
         this.showTopicIconInName = showTopicIconInName;
-        if (messageObject != null) {
-            lastMessageDate = messageObject.messageOwner.date;
-            currentEditDate = messageObject != null ? messageObject.messageOwner.edit_date : 0;
-            markUnread = false;
-            messageId = messageObject != null ? messageObject.getId() : 0;
-            lastUnreadState = messageObject != null && messageObject.isUnread();
-        }
-        if (message != null) {
-            lastSendState = message.messageOwner.send_state;
-        }
+        lastMessageDate = messageObject != null ? messageObject.messageOwner.date : 0;
+        currentEditDate = messageObject != null ? messageObject.messageOwner.edit_date : 0;
+        markUnread = false;
+        messageId = messageObject != null ? messageObject.getId() : 0;
+        lastUnreadState = messageObject != null && messageObject.isUnread();
+        lastSendState = messageObject != null ? messageObject.messageOwner.send_state : 0;
         if (!animated) {
             lastStatusDrawableParams = -1;
         }
-        if (topic != null) {
-            groupMessages = topic.groupedMessages;
-        }
+        groupMessages = topic == null ? null : topic.groupedMessages;
         if (forumTopic != null && forumTopic.id == 1) {
             if (archivedChatsDrawable != null) {
                 archivedChatsDrawable.setCell(this);
@@ -924,27 +918,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
     }
 
     public void setDialog(long dialog_id, MessageObject messageObject, int date, boolean useMe, boolean animated) {
-        if (currentDialogId != dialog_id) {
-            lastStatusDrawableParams = -1;
-        }
-        currentDialogId = dialog_id;
-        lastDialogChangedTime = System.currentTimeMillis();
-        message = messageObject;
-        useMeForMyMessages = useMe;
-        isDialogCell = false;
-        lastMessageDate = date;
-        currentEditDate = messageObject != null ? messageObject.messageOwner.edit_date : 0;
-        unreadCount = 0;
-        markUnread = false;
-        messageId = messageObject != null ? messageObject.getId() : 0;
-        mentionCount = 0;
-        reactionMentionCount = 0;
-        pollVotesMentionCount = 0;
-        lastUnreadState = messageObject != null && messageObject.isUnread();
-        if (message != null) {
-            lastSendState = message.messageOwner.send_state;
-        }
-        update(0, animated);
+        setDialog(dialog_id, messageObject, null, date, useMe, animated);
     }
 
     public void setDialog(long dialog_id, MessageObject messageObject, ArrayList<MessageObject> groupMessageObject, int date, boolean useMe, boolean animated) {
@@ -966,9 +940,7 @@ public class DialogCell extends BaseCell implements StoriesListPlaceProvider.Ava
         pollVotesMentionCount = 0;
         lastUnreadState = messageObject != null && messageObject.isUnread();
         groupMessages = groupMessageObject;
-        if (message != null) {
-            lastSendState = message.messageOwner.send_state;
-        }
+        lastSendState = messageObject != null ? messageObject.messageOwner.send_state : 0;
         update(0, animated);
     }
 

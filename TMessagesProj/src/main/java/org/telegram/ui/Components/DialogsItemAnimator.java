@@ -639,7 +639,7 @@ public class DialogsItemAnimator extends SimpleItemAnimator {
     @Override
     public boolean isRunning() {
         return (!mPendingAdditions.isEmpty()
-                || !mPendingChanges.isEmpty()
+                || !mPendingRemovals.isEmpty()
                 || !mPendingMoves.isEmpty()
                 || !mPendingChanges.isEmpty()
                 || !mMoveAnimations.isEmpty()

@@ -200,7 +200,7 @@ public class UserInfoActivity extends UniversalFragment implements NotificationC
                         }
                         bioInfo = replaceArrows(AndroidUtilities.replaceSingleTag(formatString(R.string.EditProfileBioInfoContactsExtra, extra), this::openBioSettings), true);
                     }
-                } else if (currentType == PrivacyControlActivity.TYPE_EVERYBODY) {
+                } else if (currentType == PrivacyControlActivity.TYPE_NOBODY) {
                     if (currentPlus <= 0) {
                         bioInfo = replaceArrows(AndroidUtilities.replaceSingleTag(getString(R.string.EditProfileBioInfoNobody), this::openBioSettings), true);
                     } else {

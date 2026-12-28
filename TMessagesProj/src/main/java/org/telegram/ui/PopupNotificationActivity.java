@@ -537,7 +537,7 @@ public class PopupNotificationActivity extends Activity implements NotificationC
         });
 
         PowerManager pm = (PowerManager) ApplicationLoader.applicationContext.getSystemService(Context.POWER_SERVICE);
-        wakeLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "screen");
+        wakeLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP, "NagramX:PopupNotification");
         wakeLock.setReferenceCounted(false);
 
         handleIntent(getIntent());

@@ -3009,31 +3009,25 @@ public class TopicsFragment extends BaseFragment implements NotificationCenter.N
                 int oldId = dialogCell.forumTopic == null ? 0 : dialogCell.forumTopic.id;
                 int newId = topic.id;
                 boolean animated = oldId == newId && dialogCell.position == position && animatedUpdateEnabled;
-                if (tlMessage != null) {
-                    MessageObject messageObject = new MessageObject(currentAccount, tlMessage, false, false);
-                    if (getMessagesController().isMonoForum(-chatId)) {
-                        dialogCell.isMonoForumTopicDialog = true;
-                        dialogCell.drawAvatar = true;
-                        dialogCell.forumTopic = topic;
-
-                        dialogCell.messagePaddingStart = 72;
-                        dialogCell.chekBoxPaddingTop = 42;
-                        dialogCell.heightDefault = 72;
-                        dialogCell.heightThreeLines = 78;
-
-                        dialogCell.setDialog(DialogObject.getPeerDialogId(topic.from_id), messageObject, tlMessage.date, false, false);
-                        dialogCell.isSavedDialogCell = true;
-                        dialogCell.useSeparator = position + 1 < getItemCount();
-                    } else {
-                        dialogCell.setForumTopic(topic, -chatId, messageObject, isInPreviewMode(), animated);
-                        dialogCell.drawDivider = position != forumTopics.size() - 1 || recyclerListView.emptyViewIsVisible();
-                        dialogCell.fullSeparator = topic.pinned && (nextTopic == null || !nextTopic.pinned);
-                        dialogCell.setPinForced(topic.pinned && !topic.hidden);
-                        dialogCell.position = position;
-                    }
-                }
-
-                if (!getMessagesController().isMonoForum(-chatId)) {
+                // A topic can arrive before its top message. Always replace the recycled row's peer.
+                MessageObject messageObject = tlMessage == null ? null : new MessageObject(currentAccount, tlMessage, false, false);
+                if (getMessagesController().isMonoForum(-chatId)) {
+                    dialogCell.isMonoForumTopicDialog = true;
+                    dialogCell.drawAvatar = true;
+                    dialogCell.forumTopic = topic;
+                    dialogCell.messagePaddingStart = 72;
+                    dialogCell.chekBoxPaddingTop = 42;
+                    dialogCell.heightDefault = 72;
+                    dialogCell.heightThreeLines = 78;
+                    dialogCell.isSavedDialogCell = true;
+                    dialogCell.setDialog(DialogObject.getPeerDialogId(topic.from_id), messageObject, tlMessage == null ? 0 : tlMessage.date, false, false);
+                    dialogCell.useSeparator = position + 1 < getItemCount();
+                } else {
+                    dialogCell.setForumTopic(topic, -chatId, messageObject, isInPreviewMode(), animated);
+                    dialogCell.drawDivider = position != forumTopics.size() - 1 || recyclerListView.emptyViewIsVisible();
+                    dialogCell.fullSeparator = topic.pinned && (nextTopic == null || !nextTopic.pinned);
+                    dialogCell.setPinForced(topic.pinned && !topic.hidden);
+                    dialogCell.position = position;
                     dialogCell.setTopicIcon(topic);
                 }
 

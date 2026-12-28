@@ -51,7 +51,7 @@ public class ImportingService extends Service implements NotificationCenter.Noti
     @Override
     public void didReceivedNotification(int id, int account, Object... args) {
         if (id == NotificationCenter.historyImportProgressChanged || id == NotificationCenter.stickersImportProgressChanged) {
-            if (!hasImportingStickers() && !hasImportingStickers()) {
+            if (!hasImportingStickers() && !hasImportingHistory()) {
                 stopSelf();
             }
         }
@@ -105,7 +105,11 @@ public class ImportingService extends Service implements NotificationCenter.Noti
             // ForegroundServiceStartNotAllowedException, e.g. when the dataSync time limit is exhausted
             FileLog.e(e);
         }
-        NotificationManagerCompat.from(ApplicationLoader.applicationContext).notify(5, builder.build());
+        try {
+            NotificationManagerCompat.from(ApplicationLoader.applicationContext).notify(5, builder.build());
+        } catch (SecurityException denied) {
+            FileLog.e(denied);
+        }
         return Service.START_NOT_STICKY;
     }
 

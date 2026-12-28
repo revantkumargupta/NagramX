@@ -48,8 +48,6 @@ import org.telegram.ui.Components.UniversalAdapter;
 import org.telegram.ui.ContactsActivity;
 
 import java.util.ArrayList;
-import java.util.Timer;
-import java.util.TimerTask;
 
 public class SearchAdapter extends RecyclerListView.SelectionAdapter {
 
@@ -59,7 +57,8 @@ public class SearchAdapter extends RecyclerListView.SelectionAdapter {
     private ArrayList<CharSequence> searchResultNames = new ArrayList<>();
     private SearchAdapterHelper searchAdapterHelper;
     private LongSparseArray<TLRPC.User> selectedUsers;
-    private Timer searchTimer;
+    private final int currentAccount = UserConfig.selectedAccount;
+    private Runnable pendingSearch;
     private boolean allowUsernameSearch;
     private boolean useUserCell;
     private boolean onlyMutual;
@@ -70,8 +69,6 @@ public class SearchAdapter extends RecyclerListView.SelectionAdapter {
     private long channelId;
     private boolean searchInProgress;
     private int searchReqId;
-    private int searchPointer;
-    private ArrayList<ContactEntry> allUnregistredContacts;
     private ArrayList<ContactsController.Contact> unregistredContacts = new ArrayList<>();
     private String lastQuery;
     public boolean includeSearch;
@@ -110,13 +107,13 @@ public class SearchAdapter extends RecyclerListView.SelectionAdapter {
     }
 
     public void searchDialogs(final String query) {
-        try {
-            if (searchTimer != null) {
-                searchTimer.cancel();
-            }
-        } catch (Exception e) {
-            FileLog.e(e);
+        if (pendingSearch != null) {
+            AndroidUtilities.cancelRunOnUIThread(pendingSearch);
+            pendingSearch = null;
         }
+        // Invalidate background results as soon as the text changes, including on clear.
+        final int searchReqIdFinal = ++searchReqId;
+        searchInProgress = false;
         searchResult.clear();
         unregistredContacts.clear();
         searchResultNames.clear();
@@ -124,43 +121,27 @@ public class SearchAdapter extends RecyclerListView.SelectionAdapter {
             searchAdapterHelper.queryServerSearch(null, true, allowChats, allowBots, allowSelf, false, channelId, allowPhoneNumbers, 0, 0);
         }
         notifyDataSetChanged();
-        if (!TextUtils.isEmpty(query)) {
-            searchTimer = new Timer();
-            searchTimer.schedule(new TimerTask() {
-                @Override
-                public void run() {
-                    try {
-                        searchTimer.cancel();
-                        searchTimer = null;
-                    } catch (Exception e) {
-                        FileLog.e(e);
-                    }
-                    processSearch(query);
-                }
-            }, 200, 300);
+        if (TextUtils.isEmpty(query) || query.trim().isEmpty()) {
+            lastQuery = null;
+            onSearchProgressChanged();
+            return;
         }
-    }
-
-    private void processSearch(final String query) {
-        AndroidUtilities.runOnUIThread(() -> {
+        pendingSearch = () -> {
+            if (searchReqIdFinal != searchReqId) return;
+            pendingSearch = null;
             lastQuery = query;
             if (allowUsernameSearch) {
                 searchAdapterHelper.queryServerSearch(query, true, allowChats, allowBots, allowSelf, false, channelId, allowPhoneNumbers, -1, 1);
             }
-            final int currentAccount = UserConfig.selectedAccount;
-            final ArrayList<TLRPC.TL_contact> contactsCopy = new ArrayList<>(ContactsController.getInstance(currentAccount).contacts);
+            ContactsController controller = ContactsController.getInstance(currentAccount);
+            final ArrayList<TLRPC.TL_contact> contactsCopy = new ArrayList<>(controller.contacts);
+            final ArrayList<ContactsController.Contact> phoneBook = new ArrayList<>(controller.phoneBookContacts);
             searchInProgress = true;
-            searchReqId = searchPointer++;
-            int searchReqIdFinal = searchReqId;
             notifyDataSetChanged();
             Utilities.searchQueue.postRunnable(() -> {
                 String search1 = query.trim().toLowerCase();
-                if (search1.length() == 0) {
-                    updateSearchResults(searchReqIdFinal, new ArrayList<>(), new ArrayList<>(), unregistredContacts);
-                    return;
-                }
                 String search2 = LocaleController.getInstance().getTranslitString(search1);
-                if (search1.equals(search2) || search2.length() == 0) {
+                if (search1.equals(search2) || TextUtils.isEmpty(search2)) {
                     search2 = null;
                 }
                 String[] search = new String[1 + (search2 != null ? 1 : 0)];
@@ -176,7 +157,7 @@ public class SearchAdapter extends RecyclerListView.SelectionAdapter {
                 for (int a = 0; a < contactsCopy.size(); a++) {
                     TLRPC.TL_contact contact = contactsCopy.get(a);
                     TLRPC.User user = MessagesController.getInstance(currentAccount).getUser(contact.user_id);
-                    if (!allowSelf && user.self || onlyMutual && !user.mutual_contact || ignoreUsers != null && ignoreUsers.indexOfKey(contact.user_id) >= 0) {
+                    if (user == null || !allowSelf && user.self || onlyMutual && !user.mutual_contact || ignoreUsers != null && ignoreUsers.indexOfKey(contact.user_id) >= 0) {
                         continue;
                     }
 
@@ -202,7 +183,7 @@ public class SearchAdapter extends RecyclerListView.SelectionAdapter {
                             }
                         }
                         String username = UserObject.getPublicUsername(user);
-                        if (found == 0 && username != null && username.startsWith(q)) {
+                        if (found == 0 && username != null && username.regionMatches(true, 0, q, 0, q.length())) {
                             found = 2;
                         }
                         if (found != 0) {
@@ -217,26 +198,16 @@ public class SearchAdapter extends RecyclerListView.SelectionAdapter {
                     }
                 }
 
-                if (allUnregistredContacts == null) {
-                    allUnregistredContacts = new ArrayList<>();
-                    for (ContactsController.Contact contact : ContactsController.getInstance(currentAccount).phoneBookContacts) {
-                        ContactEntry contactEntry = new ContactEntry();
-                        contactEntry.contact = contact;
-                        contactEntry.q1 = (contact.first_name + " " + contact.last_name).toLowerCase();
-                        contactEntry.q2 = (contact.last_name + " " + contact.first_name).toLowerCase();
-                        allUnregistredContacts.add(contactEntry);
-                    }
-                }
-                for (int i = 0; i < allUnregistredContacts.size(); i++) {
-                    ContactEntry contact = allUnregistredContacts.get(i);
-                    if ((search2 != null && (contact.q1.toLowerCase().contains(search2) || contact.q1.toLowerCase().contains(search2))) || contact.q1.toLowerCase().contains(search1) || contact.q1.toLowerCase().contains(search1)) {
-                        unregistredContacts.add(contact.contact);
+                for (ContactsController.Contact contact : phoneBook) {
+                    if (contact != null && matchesPhoneBookName(contact.first_name, contact.last_name, search)) {
+                        unregistredContacts.add(contact);
                     }
                 }
 
                 updateSearchResults(searchReqIdFinal, resultArray, resultArrayNames, unregistredContacts);
             });
-        });
+        };
+        AndroidUtilities.runOnUIThread(pendingSearch, 200);
     }
 
     private void updateSearchResults(int searchReqIdFinal, final ArrayList<Object> users, final ArrayList<CharSequence> names, ArrayList<ContactsController.Contact> unregistredContacts) {
@@ -535,9 +506,14 @@ public class SearchAdapter extends RecyclerListView.SelectionAdapter {
         return 0;
     }
 
-    private static class ContactEntry {
-        String q1;
-        String q2;
-        ContactsController.Contact contact;
+    static boolean matchesPhoneBookName(String firstName, String lastName, String[] queries) {
+        String first = firstName == null ? "" : firstName.trim().toLowerCase();
+        String last = lastName == null ? "" : lastName.trim().toLowerCase();
+        String normal = first + " " + last;
+        String reversed = last + " " + first;
+        for (String query : queries) {
+            if (normal.contains(query) || reversed.contains(query)) return true;
+        }
+        return false;
     }
 }

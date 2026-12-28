@@ -18922,9 +18922,8 @@ public class MessagesController extends BaseController implements NotificationCe
                         getMediaDataController().reorderStickers(type, ((TL_update.TL_updateStickerSetsOrder) baseUpdate).order, false);
                     } else if (baseUpdate instanceof TL_update.TL_updateRecentReactions) {
                         getMediaDataController().loadRecentAndTopReactions(true);
-                    } else if (baseUpdate instanceof TL_update.TL_updateRecentReactions) {
-                        getMediaDataController().loadSavedReactions(true);
                     } else if (baseUpdate instanceof TL_update.TL_updateSavedReactionTags) {
+                        getMediaDataController().loadSavedReactions(true);
                         getSavedReactionTags(0, true);
                     } else if (baseUpdate instanceof TL_update.TL_updateSentWalletTransaction) {
                         GramWallet.getInstance(currentAccount).onUpdate((TL_update.TL_updateSentWalletTransaction) baseUpdate);

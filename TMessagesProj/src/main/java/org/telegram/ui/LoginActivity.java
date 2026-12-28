@@ -5695,7 +5695,7 @@ public class LoginActivity extends BaseFragment implements NotificationCenter.No
             if (isRippleEnabled() && event.getAction() == MotionEvent.ACTION_DOWN) {
                 rippleDrawable.setHotspot(event.getX(), event.getY());
                 rippleDrawable.setState(new int[]{android.R.attr.state_enabled, android.R.attr.state_pressed});
-            } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_UP) {
+            } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
                 rippleDrawable.setState(new int[]{});
             }
             return super.onTouchEvent(event);

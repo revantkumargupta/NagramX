@@ -589,9 +589,11 @@ public class ContactsController extends BaseController {
             ContentResolver cr = ApplicationLoader.applicationContext.getContentResolver();
             try (Cursor pCur = cr.query(ContactsContract.RawContacts.CONTENT_URI, new String[]{ContactsContract.RawContacts.VERSION}, null, null, null)) {
                 if (pCur != null) {
+                    int versionColumn = pCur.getColumnIndex(ContactsContract.RawContacts.VERSION);
+                    if (versionColumn < 0) return false;
                     StringBuilder currentVersion = new StringBuilder();
                     while (pCur.moveToNext()) {
-                        currentVersion.append(pCur.getString(pCur.getColumnIndex(ContactsContract.RawContacts.VERSION)));
+                        currentVersion.append(pCur.getString(versionColumn)).append(',');
                     }
                     String newContactsVersion = currentVersion.toString();
                     if (lastContactsVersions.length() != 0 && !lastContactsVersions.equals(newContactsVersion)) {

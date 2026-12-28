@@ -4492,43 +4492,20 @@ public class AndroidUtilities {
     }
 
     public static CharSequence replaceTwoNewLinesToOne(CharSequence original) {
-        char[] buf = new char[2];
-        if (original instanceof StringBuilder) {
-            StringBuilder stringBuilder = (StringBuilder) original;
-            for (int a = 0, N = original.length(); a < N - 2; a++) {
-                stringBuilder.getChars(a, a + 2, buf, 0);
-                if (buf[0] == '\n' && buf[1] == '\n') {
-                    stringBuilder = stringBuilder.replace(a, a + 2, "\n");
-                    a--;
-                    N--;
-                }
-            }
-            return original;
-        } else if (original instanceof SpannableStringBuilder) {
-            SpannableStringBuilder stringBuilder = (SpannableStringBuilder) original;
-            for (int a = 0, N = original.length(); a < N - 2; a++) {
-                stringBuilder.getChars(a, a + 2, buf, 0);
-                if (buf[0] == '\n' && buf[1] == '\n') {
-                    stringBuilder = stringBuilder.replace(a, a + 2, "\n");
-                    a--;
-                    N--;
-                }
-            }
-            return original;
-        } else if (original instanceof SpannableString) {
-            if (TextUtils.indexOf(original, "\n\n") < 0) return original;
-            SpannableStringBuilder stringBuilder = new SpannableStringBuilder(original);
-            for (int a = 0, N = original.length(); a < N - 2; a++) {
-                stringBuilder.getChars(a, a + 2, buf, 0);
-                if (buf[0] == '\n' && buf[1] == '\n') {
-                    stringBuilder = stringBuilder.replace(a, a + 2, "\n");
-                    a--;
-                    N--;
-                }
-            }
-            return stringBuilder;
+        if (TextUtils.indexOf(original, "\n\n") < 0) return original;
+        CharSequence result = original;
+        if (!(original instanceof StringBuilder) && !(original instanceof SpannableStringBuilder)) {
+            result = original instanceof Spanned ? new SpannableStringBuilder(original) : new StringBuilder(original);
         }
-        return original.toString().replace("\n\n", "\n");
+        for (int i = result.length() - 1; i > 0; i--) {
+            if (result.charAt(i) != '\n' || result.charAt(i - 1) != '\n') continue;
+            if (result instanceof SpannableStringBuilder builder) {
+                builder.delete(i, i + 1);
+            } else {
+                ((StringBuilder) result).deleteCharAt(i);
+            }
+        }
+        return result != original && result instanceof StringBuilder ? result.toString() : result;
     }
 
     public static CharSequence replaceNewLines(CharSequence original) {

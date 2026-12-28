@@ -5,7 +5,7 @@
     <string name="MessageMenu">Menu Messaggi</string>
     <string name="HidePhone">Nascondi numero di telefono</string>
     <string name="DeleteAllFromSelf">Elimina i miei messaggi</string>
-    <string name="DeleteAllFromSelfAlert">Attenzione! Questo **eliminerà tutti i tuoi messaggi prima di %s** in questa chat per **tutti** i partecipanti.</string>
+    <string name="DeleteAllFromSelfAlert">Attenzione! Questa operazione **eliminerà tutti i tuoi messaggi** in questa chat per **tutti** i partecipanti.</string>
     <string name="DeleteAllFromSelfAlertBefore">Attenzione! Questa operazione **eliminerà tutti i messaggi inviati da te prima di %s** in questa chat per **tutti** i partecipanti.</string>
     <string name="DeleteAllFromSelfBefore">Prima...</string>
     <string name="DeleteAllFromSelfAdmin">Con diritti di amministratore</string>

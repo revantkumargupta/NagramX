@@ -289,11 +289,13 @@ public class NotificationBadge {
                 if (cursor != null) {
                     String entryActivityName = componentName.getClassName();
                     boolean entryActivityExist = false;
+                    int classColumn = cursor.getColumnIndex("class");
+                    if (classColumn < 0) return;
                     while (cursor.moveToNext()) {
                         int id = cursor.getInt(0);
                         ContentValues contentValues = getContentValues(componentName, badgeCount, false);
                         contentResolver.update(mUri, contentValues, "_id=?", new String[]{String.valueOf(id)});
-                        if (entryActivityName.equals(cursor.getString(cursor.getColumnIndex("class")))) {
+                        if (entryActivityName.equals(cursor.getString(classColumn))) {
                             entryActivityExist = true;
                         }
                     }
