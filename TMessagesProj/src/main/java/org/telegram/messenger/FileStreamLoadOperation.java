@@ -19,7 +19,8 @@ import androidx.annotation.Nullable;
 import androidx.annotation.OptIn;
 import androidx.media3.common.C;
 import androidx.media3.common.util.UnstableApi;
-import androidx.media3.common.util.Util;
+import androidx.media3.common.PlaybackException;
+import androidx.media3.datasource.DataSourceException;
 import androidx.media3.datasource.DataSource;
 import androidx.media3.datasource.DataSpec;
 import androidx.media3.datasource.TransferListener;
@@ -29,13 +30,12 @@ import org.telegram.tgnet.TLRPC;
 import java.io.EOFException;
 import java.io.File;
 import java.io.IOException;
+import java.io.InterruptedIOException;
 import java.io.RandomAccessFile;
 import java.io.UnsupportedEncodingException;
 import java.net.URLEncoder;
 import java.util.ArrayList;
-import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.CountDownLatch;
 
 @OptIn(markerClass = UnstableApi.class)
 public class FileStreamLoadOperation implements DataSource, FileLoadOperationStream {
@@ -46,16 +46,14 @@ public class FileStreamLoadOperation implements DataSource, FileLoadOperationStr
 
     private Uri uri;
     private long bytesRemaining;
-    private long bytesTransferred;
-    private long requestedLength;
-    private boolean opened;
+    private long availableUntil;
+    private volatile boolean opened;
     private long currentOffset;
-    private CountDownLatch countDownLatch;
+    private final StreamDataWaiter dataWaiter = new StreamDataWaiter();
     private RandomAccessFile file;
     private TLRPC.Document document;
     private Object parentObject;
     private int currentAccount;
-    File currentFile;
 
     private static final ConcurrentHashMap<Long, Integer> priorityMap = new ConcurrentHashMap<>();
 
@@ -95,7 +93,11 @@ public class FileStreamLoadOperation implements DataSource, FileLoadOperationStr
         document.size = Utilities.parseLong(uri.getQueryParameter("size"));
         document.dc_id = Utilities.parseInt(uri.getQueryParameter("dc"));
         document.mime_type = uri.getQueryParameter("mime");
-        document.file_reference = Utilities.hexToBytes(uri.getQueryParameter("reference"));
+        String reference = uri.getQueryParameter("reference");
+        document.file_reference = reference == null ? new byte[0] : Utilities.hexToBytes(reference);
+        if (document.mime_type == null) {
+            document.mime_type = "application/octet-stream";
+        }
         TLRPC.TL_documentAttributeFilename filename = new TLRPC.TL_documentAttributeFilename();
         filename.file_name = uri.getQueryParameter("name");
         document.attributes.add(filename);
@@ -104,138 +106,115 @@ public class FileStreamLoadOperation implements DataSource, FileLoadOperationStr
         } else if (document.mime_type.startsWith("audio")) {
             document.attributes.add(new TLRPC.TL_documentAttributeAudio());
         }
-        allStreams.put(document.id, this);
         currentOffset = dataSpec.position;
-        requestedLength = dataSpec.length;
-        loadOperation = FileLoader.getInstance(currentAccount).loadStreamFile(this, document, null, parentObject, currentOffset, false, getCurrentPriority());
-        bytesTransferred = 0;
-        bytesRemaining = document.size - dataSpec.position;
-        if (requestedLength != C.LENGTH_UNSET) {
-            bytesRemaining = Math.min(bytesRemaining, requestedLength - bytesTransferred);
+        availableUntil = currentOffset;
+        bytesRemaining = document.size - currentOffset;
+        if (bytesRemaining < 0) {
+            throw new DataSourceException(PlaybackException.ERROR_CODE_IO_READ_POSITION_OUT_OF_RANGE);
         }
+        if (dataSpec.length != C.LENGTH_UNSET) {
+            bytesRemaining = Math.min(bytesRemaining, dataSpec.length);
+        }
+        loadOperation = requestStream();
+        isNetwork = !loadOperation.isFinished();
         opened = true;
+        allStreams.put(document.id, this);
         transferStarted(dataSpec);
-        if (loadOperation != null) {
-            currentFile = loadOperation.getCurrentFile();
-            if (currentFile != null) {
-                try {
-                    file = new RandomAccessFile(currentFile, "r");
-                    file.seek(currentOffset);
-                    if (loadOperation.isFinished()) {
-                        isNetwork = false;
-                        bytesRemaining = currentFile.length() - currentOffset;
-                        if (requestedLength != C.LENGTH_UNSET) {
-                            bytesRemaining = Math.min(bytesRemaining, requestedLength - bytesTransferred);
-                        }
-                    }
-                } catch (Throwable e) {
-                }
-            }
-        }
-        FileLog.e("FileStreamLoadOperation " + document.id + " open operation=" + loadOperation + " currentFile=" + currentFile + " file=" + file + " bytesRemaining=" + bytesRemaining + " me=" + this);
-        FileLog.e("FileStreamLoadOperation " + document.id + " " + MessageObject.getVideoWidth(document) + "x" + MessageObject.getVideoWidth(document) + " mime_type="+document.mime_type+" codec="+MessageObject.getVideoCodec(document)+" size="+ document.size);
         return bytesRemaining;
     }
 
-    private int getCurrentPriority() {
-        Integer priority = priorityMap.getOrDefault(document.id, null);
-        if (priority != null) {
-            return priority;
+    private FileLoadOperation requestStream() throws IOException {
+        FileLoadOperation operation = FileLoader.getInstance(currentAccount).loadStreamFile(
+                this, document, null, parentObject, currentOffset, false, getStreamPrioriy(document));
+        if (operation == null) {
+            throw new IOException("Could not start media download");
         }
-        return FileLoader.PRIORITY_HIGH;
+        return operation;
     }
 
     @Override
     public int read(byte[] buffer, int offset, int readLength) throws IOException {
         if (readLength == 0) {
-//            FileLog.e("FileStreamLoadOperation " + document.id + " read 0 return");
             return 0;
-        } else if (bytesRemaining == 0) {
-//            FileLog.e("FileStreamLoadOperation " + document.id + " read RESULT_END_OF_INPUT");
+        }
+        if (bytesRemaining == 0 || !opened) {
             return C.RESULT_END_OF_INPUT;
-        } else {
-            int availableLength = 0;
-            int bytesRead;
-            try {
-                if (bytesRemaining < readLength) {
-                    readLength = (int) bytesRemaining;
-                }
-                while ((availableLength == 0 && opened) || file == null) {
-                    availableLength = (int) loadOperation.getDownloadedLengthFromOffset(currentOffset, readLength)[0];
-                    if (availableLength == 0) {
-                        countDownLatch = new CountDownLatch(1);
-                        FileLoadOperation loadOperation = FileLoader.getInstance(currentAccount).loadStreamFile(this, document, null, parentObject, currentOffset, false, getCurrentPriority());
-                        if (this.loadOperation != loadOperation) {
-//                            FileLog.e("FileStreamLoadOperation " + document.id + " read: changed operation!");
-                            this.loadOperation.removeStreamListener(this);
-                            this.loadOperation = loadOperation;
-                        }
-//                        FileLog.e("FileStreamLoadOperation " + document.id + " read sleeping.... Zzz");
-                        if (countDownLatch != null) {
-                            countDownLatch.await();
-                            countDownLatch = null;
-                        }
-                    }
-//                    FileLog.e("FileStreamLoadOperation " + document.id + " read availableLength=" + availableLength);
-                    File currentFileFast = loadOperation.getCurrentFileFast();
-                    if (file == null || !Objects.equals(currentFile, currentFileFast)) {
-                        if (BuildVars.LOGS_ENABLED) {
-                            FileLog.d("check stream file " + currentFileFast);
-                        }
-                        if (file != null) {
-                            try {
-                                file.close();
-                            } catch (Exception ignore) {
-
-                            }
-                        }
-//                        FileLog.e("FileStreamLoadOperation " + document.id + " read update file from " + currentFile + " to " + currentFileFast + " me=" + this);
-                        currentFile = currentFileFast;
-                        if (currentFile != null) {
-                            try {
-                                file = new RandomAccessFile(currentFile, "r");
-                                file.seek(currentOffset);
-                                if (loadOperation.isFinished()) {
-                                    isNetwork = false;
-                                    bytesRemaining = currentFile.length() - currentOffset;
-                                    if (requestedLength != C.LENGTH_UNSET) {
-                                        bytesRemaining = Math.min(bytesRemaining, requestedLength - bytesTransferred);
-                                    }
-                                }
-                            } catch (Throwable e) {
-                                if (loadOperation.isFinished() && !currentFile.exists()) {
-                                    FileLoader.getInstance(currentAccount).cancelLoadFile(loadOperation.getFileName());
-                                    FileLoadOperation newLoadOperation = FileLoader.getInstance(currentAccount).loadStreamFile(this, document, null, parentObject, currentOffset, false, getCurrentPriority());
-                                    if (this.loadOperation != newLoadOperation) {
-//                            FileLog.e("FileStreamLoadOperation " + document.id + " read: changed operation!");
-                                        this.loadOperation.removeStreamListener(this);
-                                        this.loadOperation = newLoadOperation;
-                                    }
-                                }
-                            }
-                        }
-                    } else {
-//                        FileLog.e("FileStreamLoadOperation " + document.id + " read have exact same file");
-                    }
-                }
-                if (!opened) {
-//                    FileLog.e("FileStreamLoadOperation " + document.id + " read return, not opened");
-                    return 0;
-                }
-                bytesRead = file.read(buffer, offset, availableLength);
-                if (bytesRead > 0) {
-                    currentOffset += bytesRead;
-                    bytesRemaining -= bytesRead;
-                    bytesTransferred += bytesRead;
-                    bytesTransferred(bytesRead);
-                }
-            } catch (InterruptedException e) {
-                FileLog.e(e);
-                return C.RESULT_NOTHING_READ;
-            } catch (Exception e) {
-                throw new IOException(e);
+        }
+        try {
+            if (currentOffset >= availableUntil) {
+                awaitReadableRange();
             }
-            return bytesRead;
+            synchronized (this) {
+                if (!opened) {
+                    return C.RESULT_END_OF_INPUT;
+                }
+                if (file == null) {
+                    file = openMediaFile(loadOperation);
+                    file.seek(currentOffset);
+                }
+                // A downloaded range is contiguous. Reuse it across small extractor reads without
+                // blocking on the shared stage queue for each sample.
+                int length = (int) Math.min(readLength, availableUntil - currentOffset);
+                int count = file.read(buffer, offset, length);
+                if (count < 0) {
+                    throw new EOFException("Media file ended before the downloaded range");
+                }
+                currentOffset += count;
+                bytesRemaining -= count;
+                bytesTransferred(count);
+                return count;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new InterruptedIOException("Media read interrupted");
+        }
+    }
+
+    private void awaitReadableRange() throws IOException, InterruptedException {
+        final long deadline = System.nanoTime() + StreamDataWaiter.TIMEOUT_NANOS;
+        boolean requested = false;
+        while (opened) {
+            long observed = dataWaiter.snapshot();
+            FileLoadOperation operation = loadOperation;
+            long available = operation.getDownloadedLengthFromOffset(currentOffset, bytesRemaining)[0];
+            if (!opened) return;
+            if (available > 0) {
+                availableUntil = currentOffset + Math.min(bytesRemaining, available);
+                return;
+            }
+            if (!requested || operation.isPaused()) {
+                FileLoadOperation next = requestStream();
+                requested = true;
+                synchronized (this) {
+                    if (!opened) {
+                        next.removeStreamListener(this);
+                        return;
+                    }
+                    if (operation != next) {
+                        operation.removeStreamListener(this);
+                        closeFile();
+                        loadOperation = next;
+                        continue;
+                    }
+                }
+            }
+            if (operation.hasFailed()) {
+                throw new IOException("Media download stopped");
+            }
+            requested = dataWaiter.awaitChange(observed, deadline);
+        }
+    }
+
+    private RandomAccessFile openMediaFile(FileLoadOperation operation) throws IOException {
+        // A descriptor stays valid across rename. The name can change during the first open.
+        File path = operation.getCurrentFileFast();
+        if (path == null) throw new IOException("Missing media file");
+        try {
+            return new RandomAccessFile(path, "r");
+        } catch (IOException e) {
+            File finalPath = operation.getCacheFileFinal();
+            if (!operation.isFinished() || finalPath == null || path.equals(finalPath)) throw e;
+            return new RandomAccessFile(finalPath, "r");
         }
     }
 
@@ -244,41 +223,38 @@ public class FileStreamLoadOperation implements DataSource, FileLoadOperationStr
         return uri;
     }
 
-    @Override
-    public void close() {
-        FileLog.e("FileStreamLoadOperation " + document.id + " close me=" + this);
-        if (loadOperation != null) {
-            loadOperation.removeStreamListener(this);
-        }
+    private void closeFile() {
         if (file != null) {
             try {
                 file.close();
-            } catch (Exception e) {
+            } catch (IOException e) {
                 FileLog.e(e);
             }
             file = null;
         }
-        uri = null;
-        allStreams.remove(document.id);
-        if (opened) {
-            opened = false;
-            transferEnded();
+    }
+
+    @Override
+    public synchronized void close() {
+        boolean wasOpen = opened;
+        opened = false;
+        dataWaiter.signal();
+        if (loadOperation != null) {
+            loadOperation.removeStreamListener(this);
         }
-        if (countDownLatch != null) {
-         //   FileLog.d("FileStreamLoadOperation count down");
-            countDownLatch.countDown();
-            countDownLatch = null;
+        closeFile();
+        uri = null;
+        if (document != null) {
+            allStreams.remove(document.id, this);
+        }
+        if (wasOpen) {
+            transferEnded();
         }
     }
 
     @Override
     public void newDataAvailable() {
-//        FileLog.e("FileStreamLoadOperation " + document.id + " newDataAvailable me=" + this);
-        CountDownLatch latch = countDownLatch;
-        countDownLatch = null;
-        if (latch != null) {
-            latch.countDown();
-        }
+        dataWaiter.signal();
     }
 
     public static void setPriorityForDocument(TLRPC.Document document, int priority) {

@@ -142,8 +142,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
-import java.util.Timer;
-import java.util.TimerTask;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 
@@ -1204,12 +1202,12 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     private MessageObject goingToShowMessageObject;
     private MusicListenReporter reporter;
     private boolean manualRecording;
-    private Timer progressTimer = null;
-    private final Object progressTimerSync = new Object();
+    private Runnable progressTimer;
     private boolean downloadingCurrentMessage;
     private boolean playMusicAgain;
     private PlaylistGlobalSearchParams playlistGlobalSearchParams;
     private AudioInfo audioInfo;
+    private int loadingAudioInfoFor = -1;
     private VideoPlayer videoPlayer;
     private boolean playerWasReady;
     private TextureView currentTextureView;
@@ -1271,7 +1269,6 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     public short[] recordSamples = new short[1024];
     public long samplesCount;
 
-    private final Object sync = new Object();
 
     private ArrayList<ByteBuffer> recordBuffers = new ArrayList<>();
     private ByteBuffer fileBuffer;
@@ -1589,6 +1586,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         AndroidUtilities.runOnUIThread(() -> {
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
                 NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.fileLoaded);
+                NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.fileLoadFailed);
                 NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.httpFileDidLoad);
                 NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.didReceiveNewMessages);
                 NotificationCenter.getInstance(a).addObserver(MediaController.this, NotificationCenter.messagesDeleted);
@@ -1666,85 +1664,65 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     private void startProgressTimer(final MessageObject currentPlayingMessageObject) {
-        synchronized (progressTimerSync) {
-            if (progressTimer != null) {
+        stopProgressTimer();
+        progressTimer = new Runnable() {
+            @Override
+            public void run() {
+                if (progressTimer != this || !isSamePlayingMessage(currentPlayingMessageObject)) return;
+                // Keep at most one tick queued. A busy UI must not accumulate stale playback events.
+                AndroidUtilities.runOnUIThread(this, 17);
+                if ((audioPlayer == null && videoPlayer == null) || isPaused) return;
                 try {
-                    progressTimer.cancel();
-                    progressTimer = null;
+                    long duration;
+                    long progress;
+                    float value;
+                    float bufferedValue;
+                    if (videoPlayer != null) {
+                        duration = videoPlayer.getDuration();
+                        progress = videoPlayer.getCurrentPosition();
+                        if (progress < 0 || duration <= 0) {
+                            return;
+                        }
+                        bufferedValue = videoPlayer.getBufferedPosition() / (float) duration;
+                        value = progress / (float) duration;
+                        if (value >= 1) {
+                            return;
+                        }
+                    } else {
+                        duration = audioPlayer.getDuration();
+                        progress = audioPlayer.getCurrentPosition();
+                        if (duration <= 0 || progress < 0 || seekToProgressPending != 0) return;
+                        value = progress / (float) duration;
+                        bufferedValue = audioPlayer.getBufferedPosition() / (float) duration;
+                    }
+                    lastProgress = progress;
+                    currentPlayingMessageObject.audioPlayerDuration = (int) (duration / 1000);
+                    currentPlayingMessageObject.audioProgress = value;
+                    currentPlayingMessageObject.audioProgressSec = (int) (lastProgress / 1000);
+                    currentPlayingMessageObject.audioPositionMs = lastProgress;
+                    currentPlayingMessageObject.audioDurationMs = duration;
+                    currentPlayingMessageObject.bufferedProgress = bufferedValue;
+                    if (value >= 0 && shouldSavePositionForCurrentAudio != null && SystemClock.elapsedRealtime() - lastSaveTime >= 1000) {
+                        final String saveFor = shouldSavePositionForCurrentAudio;
+                        lastSaveTime = SystemClock.elapsedRealtime();
+                        Utilities.globalQueue.postRunnable(() -> {
+                            SharedPreferences.Editor editor = ApplicationLoader.applicationContext.getSharedPreferences("media_saved_pos", Activity.MODE_PRIVATE).edit();
+                            editor.putFloat(saveFor, value).commit();
+                        });
+                    }
+                    NotificationCenter.getInstance(currentPlayingMessageObject.currentAccount).postNotificationName(NotificationCenter.messagePlayingProgressDidChanged, currentPlayingMessageObject.getId(), value);
                 } catch (Exception e) {
                     FileLog.e(e);
                 }
             }
-            final String fileName = currentPlayingMessageObject.getFileName();
-            progressTimer = new Timer();
-            progressTimer.schedule(new TimerTask() {
-                @Override
-                public void run() {
-                    synchronized (sync) {
-                        AndroidUtilities.runOnUIThread(() -> {
-                            if ((audioPlayer != null || videoPlayer != null) && !isPaused) {
-                                try {
-                                    long duration;
-                                    long progress;
-                                    float value;
-                                    float bufferedValue;
-                                    if (videoPlayer != null) {
-                                        duration = videoPlayer.getDuration();
-                                        progress = videoPlayer.getCurrentPosition();
-                                        if (progress < 0 || duration <= 0) {
-                                            return;
-                                        }
-                                        bufferedValue = videoPlayer.getBufferedPosition() / (float) duration;
-                                        value = progress / (float) duration;
-                                        if (value >= 1) {
-                                            return;
-                                        }
-                                    } else {
-                                        duration = audioPlayer.getDuration();
-                                        progress = audioPlayer.getCurrentPosition();
-                                        value = duration >= 0 ? (progress / (float) duration) : 0.0f;
-                                        bufferedValue = audioPlayer.getBufferedPosition() / (float) duration;
-                                        if (duration == C.TIME_UNSET || progress < 0 || seekToProgressPending != 0) {
-                                            return;
-                                        }
-                                    }
-                                    lastProgress = progress;
-                                    currentPlayingMessageObject.audioPlayerDuration = (int) (duration / 1000);
-                                    currentPlayingMessageObject.audioProgress = value;
-                                    currentPlayingMessageObject.audioProgressSec = (int) (lastProgress / 1000);
-                                    currentPlayingMessageObject.audioPositionMs = lastProgress;
-                                    currentPlayingMessageObject.audioDurationMs = duration;
-                                    currentPlayingMessageObject.bufferedProgress = bufferedValue;
-                                    if (value >= 0 && shouldSavePositionForCurrentAudio != null && SystemClock.elapsedRealtime() - lastSaveTime >= 1000) {
-                                        final String saveFor = shouldSavePositionForCurrentAudio;
-                                        lastSaveTime = SystemClock.elapsedRealtime();
-                                        Utilities.globalQueue.postRunnable(() -> {
-                                            SharedPreferences.Editor editor = ApplicationLoader.applicationContext.getSharedPreferences("media_saved_pos", Activity.MODE_PRIVATE).edit();
-                                            editor.putFloat(saveFor, value).commit();
-                                        });
-                                    }
-                                    NotificationCenter.getInstance(currentPlayingMessageObject.currentAccount).postNotificationName(NotificationCenter.messagePlayingProgressDidChanged, currentPlayingMessageObject.getId(), value);
-                                } catch (Exception e) {
-                                    FileLog.e(e);
-                                }
-                            }
-                        });
-                    }
-                }
-            }, 0, 17);
-        }
+        };
+        AndroidUtilities.runOnUIThread(progressTimer);
     }
 
     private void stopProgressTimer() {
-        synchronized (progressTimerSync) {
-            if (progressTimer != null) {
-                try {
-                    progressTimer.cancel();
-                    progressTimer = null;
-                } catch (Exception e) {
-                    FileLog.e(e);
-                }
-            }
+        if (progressTimer != null) {
+            AndroidUtilities.cancelRunOnUIThread(progressTimer);
+            progressTimer = null;
         }
     }
 
@@ -1913,15 +1891,18 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     if (downloadingCurrentMessage) {
                         playMusicAgain = true;
                         playMessage(playingMessageObject);
-                    } else if (audioInfo == null) {
-                        try {
-                            File cacheFile = FileLoader.getInstance(UserConfig.selectedAccount).getPathToMessage(playingMessageObject.messageOwner);
-                            audioInfo = AudioInfo.getAudioInfo(cacheFile);
-                        } catch (Exception e) {
-                            FileLog.e(e);
-                        }
+                    } else if (audioInfo == null && audioPlayer != null && playingMessageObject.isMusic()) {
+                        File cacheFile = FileLoader.getInstance(account).getPathToMessage(playingMessageObject.messageOwner);
+                        loadAudioInfo(playingMessageObject, cacheFile, playerNum);
                     }
                 }
+            }
+        } else if (id == NotificationCenter.fileLoadFailed) {
+            if (downloadingCurrentMessage && playingMessageObject != null && playingMessageObject.currentAccount == account &&
+                    TextUtils.equals(FileLoader.getAttachFileName(playingMessageObject.getDocument()), (String) args[0]) &&
+                    !FileLoader.getInstance(account).isLoadingFile((String) args[0])) {
+                downloadingCurrentMessage = false;
+                cleanupPlayer(true, true, false, false, true);
             }
         } else if (id == NotificationCenter.messagesDeleted) {
             boolean scheduled = (Boolean) args[2];
@@ -2538,6 +2519,10 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     public void cleanupPlayer(boolean notify, boolean stopService, boolean byVoiceEnd, boolean transferPlayerToPhotoViewer) {
+        cleanupPlayer(notify, stopService, byVoiceEnd, transferPlayerToPhotoViewer, false);
+    }
+
+    private void cleanupPlayer(boolean notify, boolean stopService, boolean byVoiceEnd, boolean transferPlayerToPhotoViewer, boolean failed) {
         if (stopService && restoreMusicPlaylistState()) {
             return;
         }
@@ -2656,7 +2641,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                         closeRoundPip();
                     }
                 } else {
-                    if ((lastFile.isVoice() || lastFile.isRoundVideo()) && lastFile.getId() != 0) {
+                    if (!failed && (lastFile.isVoice() || lastFile.isRoundVideo()) && lastFile.getId() != 0) {
                         startRecordingIfFromSpeaker();
                     }
                     NotificationCenter.getInstance(lastFile.currentAccount).postNotificationName(NotificationCenter.messagePlayingDidReset, lastFile.getId(), stopService);
@@ -2687,7 +2672,11 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     private boolean isSamePlayingMessage(MessageObject messageObject) {
-        return playingMessageObject != null && playingMessageObject.getDialogId() == messageObject.getDialogId() && playingMessageObject.getId() == messageObject.getId() && ((playingMessageObject.eventId == 0) == (messageObject.eventId == 0));
+        return playingMessageObject != null && messageObject != null &&
+                playingMessageObject.currentAccount == messageObject.currentAccount &&
+                playingMessageObject.getDialogId() == messageObject.getDialogId() &&
+                playingMessageObject.getId() == messageObject.getId() &&
+                playingMessageObject.eventId == messageObject.eventId;
     }
 
     public boolean seekToProgress(MessageObject messageObject, float progress) {
@@ -3562,7 +3551,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
             @Override
             public void onError(VideoPlayer player, Exception e) {
-                FileLog.e(e);
+                onPlaybackError(player, tag, e);
             }
 
             @Override
@@ -3759,6 +3748,28 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
     }
 
+    private void onPlaybackError(VideoPlayer failedPlayer, int tag, Exception error) {
+        if (tag != playerNum || failedPlayer == null || (failedPlayer != audioPlayer && failedPlayer != videoPlayer)) return;
+        FileLog.e(error);
+        // A player in STATE_IDLE still has playWhenReady set. Keeping it makes Play a no-op.
+        cleanupPlayer(true, true, false, false, true);
+    }
+
+    private void loadAudioInfo(MessageObject message, File file, int tag) {
+        if (loadingAudioInfoFor == tag) return;
+        loadingAudioInfoFor = tag;
+        Utilities.globalQueue.postRunnable(() -> {
+            AudioInfo info = AudioInfo.getAudioInfo(file);
+            AndroidUtilities.runOnUIThread(() -> {
+                if (loadingAudioInfoFor == tag) loadingAudioInfoFor = -1;
+                if (info == null || tag != playerNum || audioPlayer == null || !isSamePlayingMessage(message)) return;
+                audioInfo = info;
+                NotificationCenter.getInstance(message.currentAccount).postNotificationName(
+                        NotificationCenter.messagePlayingPlayStateChanged, message.getId());
+            });
+        });
+    }
+
     public boolean playMessage(final MessageObject messageObject) {
         return playMessage(messageObject, false);
     }
@@ -3803,19 +3814,19 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         boolean exists = false;
         if (messageObject.messageOwner.attachPath != null && messageObject.messageOwner.attachPath.length() > 0) {
             file = new File(messageObject.messageOwner.attachPath);
-            exists = file.exists();
+            exists = file.isFile() && file.length() > 0;
             if (!exists) {
                 file = null;
             }
         }
         final File cacheFile = file != null ? file : FileLoader.getInstance(messageObject.currentAccount).getPathToMessage(messageObject.messageOwner);
         boolean canStream = SharedConfig.streamMedia && (messageObject.isMusic() || messageObject.isRoundVideo() || messageObject.isVideo() && messageObject.canStreamVideo()) && !messageObject.shouldEncryptPhotoOrVideo() && !DialogObject.isEncryptedDialog(messageObject.getDialogId());
-        if (cacheFile != file && !(exists = cacheFile.exists()) && !canStream) {
-            FileLoader.getInstance(messageObject.currentAccount).loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_LOW, messageObject.shouldEncryptPhotoOrVideo() ? 2 : 0);
+        audioInfo = null;
+        if (cacheFile != file && !(exists = cacheFile.isFile() && cacheFile.length() > 0) && !canStream) {
+            FileLoader.getInstance(messageObject.currentAccount).loadFile(messageObject.getDocument(), messageObject, FileLoader.PRIORITY_HIGH, messageObject.shouldEncryptPhotoOrVideo() ? 2 : 0);
             downloadingCurrentMessage = true;
             isPaused = false;
             lastProgress = 0;
-            audioInfo = null;
             playingMessageObject = messageObject;
             if (canStartMusicPlayerService()) {
                 Intent intent = new Intent(ApplicationLoader.applicationContext, MusicPlayerService.class);
@@ -3869,7 +3880,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
                 @Override
                 public void onError(VideoPlayer player, Exception e) {
-                    FileLog.e(e);
+                    onPlaybackError(player, tag, e);
                 }
 
                 @Override
@@ -3946,7 +3957,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     Uri uri = Uri.parse("tg://" + messageObject.getFileName() + params);
                     videoPlayer.preparePlayer(uri, "other");
                 } catch (Exception e) {
-                    FileLog.e(e);
+                    onPlaybackError(videoPlayer, tag, e);
+                    return false;
                 }
             }
             if (messageObject.isRoundVideo()) {
@@ -3981,10 +3993,9 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                                 if (!playlist.isEmpty() && (playlist.size() > 1 || !messageObject.isVoice())) {
                                     playNextMessageWithoutOrder(true);
                                 } else {
-                                    if (NaConfig.INSTANCE.getDontAutoPlayNextVoice().Bool()) {
-                                    MediaController.getInstance().cleanupPlayer(true, true);
+                                    boolean stop = NaConfig.INSTANCE.getDontAutoPlayNextVoice().Bool();
+                                    cleanupPlayer(true, stop || hasNoNextVoiceOrRoundVideoMessage(), !stop && messageObject.isVoice(), false);
                                 }
-                                cleanupPlayer(true, hasNoNextVoiceOrRoundVideoMessage(), messageObject.isVoice(), false);}
                             }
                         } else if (audioPlayer != null && seekToProgressPending != 0 && (playbackState == ExoPlayer.STATE_READY || playbackState == ExoPlayer.STATE_IDLE)) {
                             int seekTo = (int) (audioPlayer.getDuration() * seekToProgressPending);
@@ -3999,7 +4010,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
                     @Override
                     public void onError(VideoPlayer player, Exception e) {
-
+                        onPlaybackError(player, tag, e);
                     }
 
                     @Override
@@ -4065,10 +4076,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                         clearPlaylist();
                     }
                 } else {
-                    try {
-                        audioInfo = AudioInfo.getAudioInfo(cacheFile);
-                    } catch (Exception e) {
-                        FileLog.e(e);
+                    if (exists && messageObject.isMusic()) {
+                        loadAudioInfo(messageObject, cacheFile, tag);
                     }
                     String name = messageObject.getFileName();
                     if (!TextUtils.isEmpty(name) && messageObject.getDuration() >= 10 * 60) {
@@ -4524,7 +4533,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         if (audioPlayer == null && videoPlayer == null || messageObject == null || playingMessageObject == null) {
             return false;
         }
-        if (playingMessageObject.eventId != 0 && playingMessageObject.eventId == messageObject.eventId) {
+        if (playingMessageObject.currentAccount == messageObject.currentAccount && playingMessageObject.eventId != 0 && playingMessageObject.eventId == messageObject.eventId) {
             return !downloadingCurrentMessage;
         }
         if (isSamePlayingMessage(messageObject)) {

@@ -27,6 +27,7 @@ import java.util.HashMap;
 import java.util.LinkedList;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -1188,11 +1189,20 @@ public class FileLoader extends BaseController {
     protected FileLoadOperation loadStreamFile(final FileLoadOperationStream stream, final TLRPC.Document document, final ImageLocation location, final Object parentObject, final long offset, final boolean priority, int loadingPriority, int cacheType) {
         final CountDownLatch semaphore = new CountDownLatch(1);
         final FileLoadOperation[] result = new FileLoadOperation[1];
-        fileLoaderQueue.postRunnable(() -> {
-            result[0] = loadFileInternal(document, null, null, document == null && location != null ? location.location : null, location, parentObject, document == null && location != null ? "mp4" : null, document == null && location != null ? location.currentSize : 0, loadingPriority, stream, offset, priority, cacheType);
-            semaphore.countDown();
-        });
-        awaitFileLoadOperation(semaphore, true);
+        Runnable load = () -> {
+            try {
+                result[0] = loadFileInternal(document, null, null, document == null && location != null ? location.location : null, location, parentObject, document == null && location != null ? "mp4" : null, document == null && location != null ? location.currentSize : 0, loadingPriority, stream, offset, priority, cacheType);
+            } catch (RuntimeException e) {
+                FileLog.e(e);
+            } finally {
+                semaphore.countDown();
+            }
+        };
+        if (Thread.currentThread() == fileLoaderQueue) {
+            load.run();
+        } else if (!fileLoaderQueue.postRunnable(load) || !awaitFileLoadOperation(semaphore, stream instanceof AnimatedFileDrawableStream)) {
+            return null;
+        }
         return result[0];
     }
 
@@ -1202,12 +1212,13 @@ public class FileLoader extends BaseController {
      * For cases when two {@link ImageReceiver} require loading of the same file and the first {@link ImageReceiver} decides to cancel the operation.
      * For example, to autoplay a video after sending a message.
      */
-    private void awaitFileLoadOperation(CountDownLatch latch, boolean ignoreInterruption) {
+    private boolean awaitFileLoadOperation(CountDownLatch latch, boolean ignoreInterruption) {
         try {
-            latch.await();
-        } catch (Exception e) {
-            FileLog.e(e, false);
-            if (ignoreInterruption) awaitFileLoadOperation(latch, false);
+            return latch.await(StreamDataWaiter.TIMEOUT_NANOS, TimeUnit.NANOSECONDS);
+        } catch (InterruptedException e) {
+            if (ignoreInterruption) return awaitFileLoadOperation(latch, false);
+            Thread.currentThread().interrupt();
+            return false;
         }
     }
 

@@ -107,6 +107,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 
@@ -178,6 +179,7 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     public boolean allowMultipleInstances;
 
     private boolean triedReinit;
+    private boolean triedAv1Fallback;
 
     private Uri currentUri;
 
@@ -276,7 +278,7 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
             } else {
                 factory = new DefaultRenderersFactory(ApplicationLoader.applicationContext);
             }
-            factory.setExtensionRendererMode(getPlayerExtensionRendererMode());
+            factory.setExtensionRendererMode(getPlayerExtensionRendererMode()).setEnableDecoderFallback(true);
             ExoPlayer.Builder builder = new ExoPlayer.Builder(ApplicationLoader.applicationContext).setRenderersFactory(factory)
                     .setTrackSelector(trackSelector)
                     .setLoadControl(loadControl);
@@ -306,8 +308,8 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
         if (mixedAudio) {
             if (audioPlayer == null) {
                 audioPlayer = withSteadyPositionUpdates(new ExoPlayer.Builder(ApplicationLoader.applicationContext)
-                        .setRenderersFactory(new DefaultRenderersFactory(ApplicationLoader.applicationContext).setExtensionRendererMode(getPlayerExtensionRendererMode()))
-                        .setTrackSelector(trackSelector)
+                        .setRenderersFactory(new DefaultRenderersFactory(ApplicationLoader.applicationContext)
+                                .setExtensionRendererMode(getPlayerExtensionRendererMode()).setEnableDecoderFallback(true))
                         .setLoadControl(loadControl)).build();
                 audioPlayer.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
@@ -429,6 +431,7 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     }
 
     public void preparePlayer(ArrayList<Quality> qualities, Quality select) {
+        if (videoQualities != qualities) triedAv1Fallback = false;
         this.videoQualities = qualities;
         this.videoQualityToSelect = select;
         this.currentQualityUri = null;
@@ -1401,6 +1404,7 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
 
     public void releasePlayer(boolean async) {
         activePlayers.remove(playerId);
+        audioUpdateHandler.removeCallbacksAndMessages(null);
         if (player != null) {
             player.release();
             player = null;
@@ -1763,24 +1767,28 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
 
     @Override
     public void onPlayerError(PlaybackException error) {
+        final ExoPlayer failedPlayer = player;
         AndroidUtilities.runOnUIThread(() -> {
+            if (player == null || player != failedPlayer) return;
             Throwable cause = error.getCause();
-            if (cause instanceof MediaCodecDecoderException) {
-                if (cause.toString().contains("av1") || cause.toString().contains("av01")) {
+            if (!triedAv1Fallback && cause instanceof MediaCodecDecoderException) {
+                String decoder = cause.toString().toLowerCase(Locale.ROOT);
+                if (decoder.contains("av1") || decoder.contains("av01")) {
+                    triedAv1Fallback = true;
                     FileLog.e(error);
                     FileLog.e("av1 codec failed, we think this codec is not supported");
-                    MessagesController.getGlobalMainSettings().edit().putBoolean("unsupport_video/av01", true).commit();
+                    MessagesController.getGlobalMainSettings().edit().putBoolean("unsupport_video/av01", true).apply();
                     if (cachedSupportedCodec != null) {
                         cachedSupportedCodec.clear();
                     }
                     videoQualities = Quality.filterByCodec(videoQualities);
-                    if (videoQualities != null) {
-                        preparePlayer(videoQualities, videoQualityToSelect);
+                    if (videoQualities != null && !videoQualities.isEmpty()) {
+                        preparePlayer(videoQualities, videoQualities.contains(videoQualityToSelect) ? videoQualityToSelect : null);
+                        return;
                     }
-                    return;
                 }
             }
-            if (textureView != null && (!triedReinit && cause instanceof MediaCodecRenderer.DecoderInitializationException || cause instanceof SurfaceNotValidException)) {
+            if (textureView != null && !triedReinit && (cause instanceof MediaCodecRenderer.DecoderInitializationException || cause instanceof SurfaceNotValidException)) {
                 triedReinit = true;
                 if (player != null) {
                     ViewGroup parent = (ViewGroup) textureView.getParent();
@@ -1817,7 +1825,7 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
                         play();
                     }
                 }
-            } else {
+            } else if (delegate != null) {
                 delegate.onError(this, error);
             }
         });
@@ -1897,20 +1905,15 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
     private class VisualizerBufferSink implements TeeAudioProcessor.AudioBufferSink {
 
         private final int BUFFER_SIZE = 1024;
-        private final int MAX_BUFFER_SIZE = BUFFER_SIZE * 8;
+        private final AudioVisualizerSamples samples = new AudioVisualizerSamples(BUFFER_SIZE);
         FourierTransform.FFT fft = new FourierTransform.FFT(BUFFER_SIZE, 48000);
         float[] real = new float[BUFFER_SIZE];
-        ByteBuffer byteBuffer;
-        int position = 0;
-
-        public VisualizerBufferSink() {
-            byteBuffer = ByteBuffer.allocateDirect(MAX_BUFFER_SIZE);
-            byteBuffer.position(0);
-        }
+        private boolean pcm16;
 
         @Override
         public void flush(int sampleRateHz, int channelCount, int encoding) {
-
+            pcm16 = encoding == C.ENCODING_PCM_16BIT;
+            samples.reset();
         }
 
 
@@ -1929,33 +1932,13 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
                 return;
             }
 
-            if (!audioVisualizerDelegate.needUpdate()) {
+            if (!pcm16 || !audioVisualizerDelegate.needUpdate()) {
                 return;
             }
-
-            int len = buffer.limit();
-            if (len > MAX_BUFFER_SIZE) {
-                audioUpdateHandler.removeCallbacksAndMessages(null);
-                audioVisualizerDelegate.onVisualizerUpdate(false, true, null);
-                return;
-//                len = MAX_BUFFER_SIZE;
-//                byte[] bytes = new byte[BUFFER_SIZE];
-//                buffer.get(bytes);
-//                byteBuffer.put(bytes, 0, BUFFER_SIZE);
-            } else {
-                byteBuffer.put(buffer);
-            }
-            position += len;
-
-            if (position >= BUFFER_SIZE) {
-                len = BUFFER_SIZE;
-                byteBuffer.position(0);
-                for (int i = 0; i < len; i++) {
-                    real[i] = (byteBuffer.getShort()) / 32768.0F;
-                }
-                byteBuffer.rewind();
-                position = 0;
-
+            long now = android.os.SystemClock.elapsedRealtime();
+            if (now - lastUpdateTime >= 64 && samples.collect(buffer, real)) {
+                lastUpdateTime = now;
+                int len = BUFFER_SIZE;
                 fft.forward(real);
                 float sum = 0;
                 for (int i = 0; i < len; i++) {
@@ -1993,13 +1976,6 @@ public class VideoPlayer implements Player.Listener, VideoListener, AnalyticsLis
                         }
                     }
                 }
-
-                int updateInterval = 64;
-
-                if (System.currentTimeMillis() - lastUpdateTime < updateInterval) {
-                    return;
-                }
-                lastUpdateTime = System.currentTimeMillis();
 
                 audioUpdateHandler.postDelayed(() -> audioVisualizerDelegate.onVisualizerUpdate(true, true, partsAmplitude), 130);
             }

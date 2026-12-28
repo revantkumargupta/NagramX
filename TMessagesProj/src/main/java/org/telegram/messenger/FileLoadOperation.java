@@ -23,6 +23,7 @@ import org.telegram.ui.Storage.CacheModel;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.RandomAccessFile;
+import java.net.SocketTimeoutException;
 import java.nio.channels.FileChannel;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -30,6 +31,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.Scanner;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.ZipException;
 
@@ -269,7 +271,7 @@ public class FileLoadOperation {
     private File cacheFileFinal;
     private File cacheIvTemp;
     private File cacheFileParts;
-    private boolean cacheFileFinalReady;
+    private volatile boolean cacheFileFinalReady;
 
     private String ext;
     private RandomAccessFile fileOutputStream;
@@ -699,25 +701,6 @@ public class FileLoadOperation {
         return cacheFileFinal;
     }
 
-    protected File getCurrentFile() {
-        final CountDownLatch countDownLatch = new CountDownLatch(1);
-        final File[] result = new File[1];
-        Utilities.stageQueue.postRunnable(() -> {
-            if (state == stateFinished && !preloadFinished) {
-                result[0] = cacheFileFinal;
-            } else {
-                result[0] = cacheFileTemp;
-            }
-            countDownLatch.countDown();
-        });
-        try {
-            countDownLatch.await();
-        } catch (Exception e) {
-            FileLog.e(e);
-        }
-        return result[0];
-    }
-
     protected File getCurrentFileFast() {
         if (state == stateFinished && !preloadFinished && cacheFileFinalReady) {
             return cacheFileFinal;
@@ -769,27 +752,34 @@ public class FileLoadOperation {
         return progress + getDownloadedLengthFromOffsetInternal(ranges, (int) (totalBytesCount * progress), totalBytesCount) / (float) totalBytesCount;
     }
 
-    protected long[] getDownloadedLengthFromOffset(final long offset, final long length) {
+    protected long[] getDownloadedLengthFromOffset(final long offset, final long length) throws InterruptedException, SocketTimeoutException {
         final CountDownLatch countDownLatch = new CountDownLatch(1);
         final long[] result = new long[2];
-        Utilities.stageQueue.postRunnable(() -> {
+        Runnable readRange = () -> {
             try {
+                // A prefix preload also enters stateFinished, but the rest of the file is absent.
+                if (preloadFinished) return;
                 result[0] = getDownloadedLengthFromOffsetInternal(notLoadedBytesRanges, offset, length);
+                if (state == stateFinished) {
+                    result[1] = 1;
+                }
             } catch (Throwable e) {
                 FileLog.e(e);
-                result[0] = 0;
+            } finally {
+                countDownLatch.countDown();
             }
-            if (state == stateFinished) {
-                result[1] = 1;
-            }
-            countDownLatch.countDown();
-        });
-        try {
-            countDownLatch.await();
-        } catch (Exception ignore) {
-
+        };
+        if (Thread.currentThread() == Utilities.stageQueue) {
+            readRange.run();
+        } else if (!Utilities.stageQueue.postRunnable(readRange) ||
+                !countDownLatch.await(StreamDataWaiter.TIMEOUT_NANOS, TimeUnit.NANOSECONDS)) {
+            throw new SocketTimeoutException("Timed out checking the downloaded media range");
         }
         return result;
+    }
+
+    boolean hasFailed() {
+        return state == stateFailed || state == stateCanceled;
     }
 
     public String getFileName() {
@@ -1060,6 +1050,7 @@ public class FileLoadOperation {
                 cacheFileFinal.delete();
             }
             finalFileExist = false;
+            cacheFileFinalReady = false;
         }
 
 
@@ -1592,11 +1583,11 @@ public class FileLoadOperation {
         if (state != stateDownloading && state != stateCancelling) {
             return;
         }
+        preloadFinished = isPreloadVideoOperation || preload;
         state = stateFinished;
         notifyStreamListeners();
         cleanup();
-        if (isPreloadVideoOperation || preload) {
-            preloadFinished = true;
+        if (preloadFinished) {
             if (BuildVars.DEBUG_VERSION) {
                 if (finishCode == FINISH_CODE_FILE_ALREADY_EXIST) {
                     FileLog.d("file already exist " + cacheFileTemp);

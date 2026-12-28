@@ -35,12 +35,20 @@ public class OtherAudioInfo extends AudioInfo {
             composer = getString(MediaMetadataRetriever.METADATA_KEY_COMPOSER);
             byte[] coverBytes = r.getEmbeddedPicture();
             if (coverBytes != null) {
-                cover = BitmapFactory.decodeByteArray(coverBytes, 0, coverBytes.length);
+                BitmapFactory.Options options = new BitmapFactory.Options();
+                options.inJustDecodeBounds = true;
+                BitmapFactory.decodeByteArray(coverBytes, 0, coverBytes.length, options);
+                options.inJustDecodeBounds = false;
+                options.inSampleSize = 1;
+                while (Math.max(options.outWidth, options.outHeight) / options.inSampleSize > 1024) {
+                    options.inSampleSize *= 2;
+                }
+                cover = BitmapFactory.decodeByteArray(coverBytes, 0, coverBytes.length, options);
             }
             if (cover != null) {
                 float scale = Math.max(cover.getWidth(), cover.getHeight()) / 120.0f;
                 if (scale > 0) {
-                    smallCover = Bitmap.createScaledBitmap(cover, (int) (cover.getWidth() / scale), (int) (cover.getHeight() / scale), true);
+                    smallCover = Bitmap.createScaledBitmap(cover, Math.max(1, (int) (cover.getWidth() / scale)), Math.max(1, (int) (cover.getHeight() / scale)), true);
                 } else {
                     smallCover = cover;
                 }
@@ -53,7 +61,7 @@ public class OtherAudioInfo extends AudioInfo {
 
         try {
             if (r != null) {
-                r.close();
+                r.release();
             }
         } catch (Exception e) {
             FileLog.e(e);

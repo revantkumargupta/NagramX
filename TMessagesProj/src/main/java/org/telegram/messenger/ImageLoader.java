@@ -2343,7 +2343,7 @@ public class ImageLoader {
                                     cacheImage.priority = img.priority;
                                     cacheImage.secureDocument = img.secureDocument;
                                     cacheImage.currentAccount = img.currentAccount;
-                                    cacheImage.finalFilePath = operation.getCurrentFile();
+                                    cacheImage.finalFilePath = operation.getCurrentFileFast();
                                     cacheImage.parentObject = img.parentObject;
                                     cacheImage.isPFrame = img.isPFrame;
                                     cacheImage.key = key;

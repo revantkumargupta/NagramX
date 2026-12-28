@@ -1,24 +1,21 @@
 package org.telegram.messenger;
 
-import androidx.media3.exoplayer.ExoPlayer;
-
-
 import org.telegram.tgnet.TLRPC;
 
-import java.util.concurrent.CountDownLatch;
+import java.io.File;
 
 public class AnimatedFileDrawableStream implements FileLoadOperationStream {
 
     private FileLoadOperation loadOperation;
-    private CountDownLatch countDownLatch;
+    private final StreamDataWaiter dataWaiter = new StreamDataWaiter();
+    private final int cacheType;
     private TLRPC.Document document;
     private ImageLocation location;
     private Object parentObject;
     private int currentAccount;
     private volatile boolean canceled;
     private final Object sync = new Object();
-    private long lastOffset;
-    private boolean waitingForLoad;
+    private volatile boolean waitingForLoad;
     private boolean preview;
     private boolean finishedLoadingFile;
     private String finishedFilePath;
@@ -34,6 +31,7 @@ public class AnimatedFileDrawableStream implements FileLoadOperationStream {
         currentAccount = a;
         preview = prev;
         this.loadingPriority = loadingPriority;
+        this.cacheType = cacheType;
         loadOperation = FileLoader.getInstance(currentAccount).loadStreamFile(this, document, location, parentObject, 0, preview, loadingPriority, cacheType);
     }
 
@@ -56,57 +54,51 @@ public class AnimatedFileDrawableStream implements FileLoadOperationStream {
                 return 0;
             }
         }
-        if (readLength == 0) {
-            return 0;
-        } else {
-            long availableLength = 0;
-            try {
-                while (availableLength == 0) {
-                    long[] result = loadOperation.getDownloadedLengthFromOffset(offset, readLength);
-                    availableLength = result[0];
-                    if (!finishedLoadingFile && result[1] != 0) {
+        if (readLength <= 0 || loadOperation == null) return 0;
+        final long deadline = System.nanoTime() + StreamDataWaiter.TIMEOUT_NANOS;
+        boolean requested = false;
+        try {
+            while (!canceled) {
+                long observed = dataWaiter.snapshot();
+                long[] result = loadOperation.getDownloadedLengthFromOffset(offset, readLength);
+                if (canceled) return 0;
+                if (!finishedLoadingFile && result[1] != 0) {
+                    File path = loadOperation.getCurrentFileFast();
+                    if (path != null && path.equals(loadOperation.getCacheFileFinal()) && path.isFile()) {
+                        finishedFilePath = path.getAbsolutePath();
                         finishedLoadingFile = true;
-                        finishedFilePath = loadOperation.getCacheFileFinal().getAbsolutePath();
-                    }
-                    if (availableLength == 0) {
-                        synchronized (sync) {
-                            if (canceled) {
-                                cancelLoadingInternal();
-                                return 0;
-                            }
-                        }
-                        countDownLatch = new CountDownLatch(1);
-                        if (loadOperation.isPaused() || lastOffset != offset || preview) {
-                            FileLoadOperation loadOperation = FileLoader.getInstance(currentAccount).loadStreamFile(this, document, location, parentObject, offset, preview, loadingPriority);
-                            if (this.loadOperation != loadOperation) {
-                                this.loadOperation.removeStreamListener(this);
-                                this.loadOperation = loadOperation;
-                            }
-                            lastOffset = offset + availableLength;
-                        }
-                        synchronized (sync) {
-                            if (canceled) {
-                                countDownLatch = null;
-                                cancelLoadingInternal();
-                                return 0;
-                            }
-                        }
-                        if (!preview) {
-                            FileLoader.getInstance(currentAccount).setLoadingVideo(document, false, true);
-                        }
-                        if (countDownLatch != null) {
-                            waitingForLoad = true;
-                            countDownLatch.await();
-                            waitingForLoad = false;
-                        }
                     }
                 }
-                lastOffset = offset + availableLength;
-            } catch (Exception e) {
-                FileLog.e(e, false);
+                if (result[0] > 0) return (int) result[0];
+                if (!requested || loadOperation.isPaused()) {
+                    FileLoadOperation next = FileLoader.getInstance(currentAccount).loadStreamFile(
+                            this, document, location, parentObject, offset, preview, loadingPriority, cacheType);
+                    if (next == null) return 0;
+                    requested = true;
+                    if (next != loadOperation) {
+                        loadOperation.removeStreamListener(this);
+                        loadOperation = next;
+                        continue;
+                    }
+                }
+                if (loadOperation.hasFailed() || canceled) return 0;
+                if (!waitingForLoad && !preview) {
+                    FileLoader.getInstance(currentAccount).setLoadingVideo(document, false, true);
+                }
+                waitingForLoad = true;
+                requested = dataWaiter.awaitChange(observed, deadline);
             }
-            return (int) availableLength;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Exception e) {
+            FileLog.e(e, false);
+        } finally {
+            if (waitingForLoad && !preview) {
+                FileLoader.getInstance(currentAccount).removeLoadingVideo(document, false, true);
+            }
+            waitingForLoad = false;
         }
+        return 0;
     }
 
     public void cancel() {
@@ -114,17 +106,10 @@ public class AnimatedFileDrawableStream implements FileLoadOperationStream {
     }
 
     public void cancel(boolean removeLoading) {
-        if (canceled) {
-            return;
-        }
         synchronized (sync) {
-            if (countDownLatch != null) {
-                countDownLatch.countDown();
-                countDownLatch = null;
-                if (removeLoading && !canceled && !preview) {
-                    FileLoader.getInstance(currentAccount).removeLoadingVideo(document, false, true);
-                }
-            }
+            if (canceled) return;
+            canceled = true;
+            dataWaiter.signal();
             if (parentObject instanceof MessageObject) {
                 MessageObject messageObject = (MessageObject) parentObject;
                 if (DownloadController.getInstance(messageObject.currentAccount).isDownloading(messageObject.getId()))  {
@@ -134,7 +119,6 @@ public class AnimatedFileDrawableStream implements FileLoadOperationStream {
             if (removeLoading) {
                 cancelLoadingInternal();
             }
-            canceled = true;
         }
     }
 
@@ -160,7 +144,7 @@ public class AnimatedFileDrawableStream implements FileLoadOperationStream {
     }
 
     public Object getParentObject() {
-        return document;
+        return parentObject;
     }
 
     public boolean isPreview() {
@@ -177,10 +161,7 @@ public class AnimatedFileDrawableStream implements FileLoadOperationStream {
 
     @Override
     public void newDataAvailable() {
-        if (countDownLatch != null) {
-            countDownLatch.countDown();
-            countDownLatch = null;
-        }
+        dataWaiter.signal();
     }
 
     public boolean isCanceled() {
