@@ -900,7 +900,7 @@ static const int64_t ENGINE_PROXY_CHECK_TIMEOUT = 10000;
 
 void ConnectionsManager::engineCheckProxy(ProxyCheckInfo *proxyCheckInfo) {
     std::unique_ptr<ProxyCheckInfo> info(proxyCheckInfo);
-    Datacenter *datacenter = getDatacenterWithId(DEFAULT_DATACENTER_ID);
+    Datacenter *datacenter = getDatacenterWithId(info->getDatacenterId());
     if (datacenter == nullptr || !datacenter->hasPermanentAuthKey()) {
         info->onRequestTime(-1);
         return;
@@ -919,7 +919,11 @@ void ConnectionsManager::engineCheckProxy(ProxyCheckInfo *proxyCheckInfo) {
     setup.framing = MTFramingAbridged;
     setup.addresses = storage.addresses.data();
     setup.address_count = storage.addresses.size();
-    engineFillProxy(setup.proxy, info->address, info->port, info->username, info->password, info->secret, storage);
+    if (info->isDatacenterCheck()) {
+        engineFillProxy(setup.proxy, proxyAddress, proxyPort, proxyUser, proxyPassword, proxySecret, storage);
+    } else {
+        engineFillProxy(setup.proxy, info->address, info->port, info->username, info->password, info->secret, storage);
+    }
     ByteArray *authKey = datacenter->authKeyPerm;
     setup.auth_key = MTBytes{authKey->bytes, authKey->length};
     storage.publicKeys.push_back(storage.keep(testBackend ? ENGINE_TEST_KEY : ENGINE_PRODUCTION_KEY));

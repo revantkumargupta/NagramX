@@ -21,6 +21,15 @@ class ProxyCheckInfo {
 public:
     ~ProxyCheckInfo();
 
+    // DatacenterActivity encodes the DC number in the port of this sentinel.
+    bool isDatacenterCheck() const {
+        return address == "ping.neko";
+    }
+
+    uint32_t getDatacenterId() const {
+        return isDatacenterCheck() ? port : DEFAULT_DATACENTER_ID;
+    }
+
     int32_t connectionNum = 0;
     int32_t requestToken = 0;
     std::string address;

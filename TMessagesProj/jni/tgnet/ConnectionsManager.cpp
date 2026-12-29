@@ -831,32 +831,42 @@ void ConnectionsManager::onConnectionClosed(Connection *connection, int reason) 
         sendingPushPing = false;
         lastPushPingTime = getCurrentTimeMonotonicMillis() - nextPingTimeOffset + 4000;
     } else if (connection->getConnectionType() == ConnectionTypeProxy) {
-        scheduleTask([&, connection] {
-            for (auto iter = proxyActiveChecks.begin(); iter != proxyActiveChecks.end(); iter++) {
-                ProxyCheckInfo *proxyCheckInfo = iter->get();
-                if (proxyCheckInfo->connectionNum == connection->getConnectionNum()) {
-                    bool found = false;
-                    for (auto iter2 = runningRequests.begin(); iter2 != runningRequests.end(); iter2++) {
-                        Request *request = iter2->get();
-                        if (connection->getConnectionToken() == request->connectionToken && request->requestToken == proxyCheckInfo->requestToken && (request->connectionType & 0x0000ffff) == ConnectionTypeProxy) {
-                            request->completed = true;
-                            DEBUG_D("2) erase request %d 0x%" PRIx64, request->requestToken, request->messageId);
-                            runningRequests.erase(iter2);
-                            proxyCheckInfo->onRequestTime(-1);
-                            found = true;
-                            break;
-                        }
-                    }
-                    if (found) {
-                        proxyActiveChecks.erase(iter);
-                        if (!proxyCheckQueue.empty()) {
-                            proxyCheckInfo = proxyCheckQueue[0].release();
-                            proxyCheckQueue.erase(proxyCheckQueue.begin());
-                            checkProxyInternal(proxyCheckInfo);
-                        }
-                    }
-                    break;
-                }
+        // The connection resets its token after this callback, and the slot can
+        // be reused before the network thread processes the deferred removal.
+        auto active = std::find_if(proxyActiveChecks.begin(), proxyActiveChecks.end(), [connection](const auto &check) {
+            return check->connectionNum == connection->getConnectionNum();
+        });
+        if (active == proxyActiveChecks.end()) {
+            return;
+        }
+        const int32_t requestToken = (*active)->requestToken;
+        const uint32_t connectionToken = connection->getConnectionToken();
+        const uint32_t datacenterId = datacenter->getDatacenterId();
+        scheduleTask([this, requestToken, connectionToken, datacenterId] {
+            auto check = std::find_if(proxyActiveChecks.begin(), proxyActiveChecks.end(), [requestToken](const auto &info) {
+                return info->requestToken == requestToken;
+            });
+            if (check == proxyActiveChecks.end()) {
+                return;
+            }
+            // A ping queued while the socket was connecting has token zero.
+            auto request = std::find_if(runningRequests.begin(), runningRequests.end(), [=](const auto &item) {
+                return item->requestToken == requestToken && item->sentDatacenterId == datacenterId
+                        && (item->connectionType & 0x0000ffff) == ConnectionTypeProxy
+                        && (item->connectionToken == 0 || item->connectionToken == connectionToken);
+            });
+            if (request == runningRequests.end()) {
+                return;
+            }
+            (*request)->completed = true;
+            runningRequests.erase(request);
+            auto failed = std::move(*check);
+            proxyActiveChecks.erase(check);
+            failed->onRequestTime(-1);
+            if (!proxyCheckQueue.empty()) {
+                auto next = std::move(proxyCheckQueue.front());
+                proxyCheckQueue.erase(proxyCheckQueue.begin());
+                checkProxyInternal(next.release());
             }
         });
     }
@@ -4170,20 +4180,29 @@ void ConnectionsManager::checkProxyInternal(ProxyCheckInfo *proxyCheckInfo) {
         proxyCheckQueue.push_back(std::unique_ptr<ProxyCheckInfo>(proxyCheckInfo));
     } else {
         auto connectionType = (ConnectionType) (ConnectionTypeProxy | (freeConnectionNum << 16));
-        Datacenter *datacenter = getDatacenterWithId(DEFAULT_DATACENTER_ID);
+        const uint32_t datacenterId = proxyCheckInfo->getDatacenterId();
+        Datacenter *datacenter = getDatacenterWithId(datacenterId);
         if (datacenter == nullptr) {
             proxyCheckInfo->onRequestTime(-1);
             delete proxyCheckInfo;
             return;
         }
-        Connection *connection = datacenter->getProxyConnection((uint8_t) freeConnectionNum, true, false);
+        // A DC probe uses the normal request queue to bring up a cold DC.
+        // Clear any proxy left by a previous check on the reused slot.
+        Connection *connection = proxyCheckInfo->isDatacenterCheck()
+                ? datacenter->createProxyConnection((uint8_t) freeConnectionNum)
+                : datacenter->getProxyConnection((uint8_t) freeConnectionNum, true, false);
         if (connection != nullptr) {
-            if (proxyCheckInfo->address != "ping.neko") connection->setOverrideProxy(proxyCheckInfo->address, proxyCheckInfo->port, proxyCheckInfo->username, proxyCheckInfo->password, proxyCheckInfo->secret);
             connection->suspendConnection();
+            if (proxyCheckInfo->isDatacenterCheck()) {
+                connection->setOverrideProxy("", 0, "", "", "");
+            } else {
+                connection->setOverrideProxy(proxyCheckInfo->address, proxyCheckInfo->port, proxyCheckInfo->username, proxyCheckInfo->password, proxyCheckInfo->secret);
+            }
             proxyCheckInfo->connectionNum = freeConnectionNum;
             auto request = new TL_ping();
             request->ping_id = proxyCheckInfo->pingId;
-            proxyCheckInfo->requestToken = sendRequest(request, nullptr, nullptr, nullptr, RequestFlagEnableUnauthorized | RequestFlagWithoutLogin, proxyCheckInfo->address != "ping.neko" ? DEFAULT_DATACENTER_ID : proxyCheckInfo->port, connectionType, true, 0);
+            proxyCheckInfo->requestToken = sendRequest(request, nullptr, nullptr, nullptr, RequestFlagEnableUnauthorized | RequestFlagWithoutLogin, datacenterId, connectionType, true, 0);
             proxyActiveChecks.push_back(std::unique_ptr<ProxyCheckInfo>(proxyCheckInfo));
         } else if (PFS_ENABLED) {
             if (datacenter->isHandshaking(false)) {
