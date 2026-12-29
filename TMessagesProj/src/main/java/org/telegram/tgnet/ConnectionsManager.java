@@ -23,6 +23,7 @@ import com.google.android.play.core.integrity.IntegrityManager;
 import com.google.android.play.core.integrity.IntegrityManagerFactory;
 import com.google.android.play.core.integrity.IntegrityTokenRequest;
 import com.google.android.play.core.integrity.IntegrityTokenResponse;
+import com.google.common.net.InetAddresses;
 import com.radolyn.ayugram.utils.AyuGhostUtils;
 
 import org.json.JSONArray;
@@ -89,7 +90,6 @@ import tw.nekomimi.nekogram.ErrorDatabase;
 
 import tw.nekomimi.nekogram.NekoXConfig;
 import tw.nekomimi.nekogram.utils.DnsFactory;
-import tw.nekomimi.nekogram.utils.ProxyUtil;
 import xyz.nextalone.nagram.NaConfig;
 
 @OptIn(markerClass = UnstableApi.class)
@@ -194,19 +194,34 @@ public class ConnectionsManager extends BaseController {
         });
     }
 
-    private static class ResolvedDomain {
+    static final class ResolvedDomain {
+        private final ArrayList<String> addresses;
+        private final long resolvedAt;
 
-        public ArrayList<String> addresses;
-        long ttl;
-
-        public ResolvedDomain(ArrayList<String> a, long t) {
-            addresses = a;
-            ttl = t;
+        private ResolvedDomain(ArrayList<String> addresses, long resolvedAt) {
+            this.addresses = addresses;
+            this.resolvedAt = resolvedAt;
         }
 
-        public String getAddress() {
-            if (addresses.isEmpty()) return "";
-            return addresses.get(Utilities.random.nextInt(addresses.size()));
+        @Nullable
+        static ResolvedDomain create(List<String> answers, long now) {
+            // DNS responses can include CNAMEs. Only numeric addresses can be
+            // passed to the socket, and a failed lookup must remain retryable.
+            ArrayList<String> addresses = new ArrayList<>(answers.size());
+            for (String answer : answers) {
+                if (answer != null && InetAddresses.isInetAddress(answer)) {
+                    addresses.add(answer);
+                }
+            }
+            return addresses.isEmpty() ? null : new ResolvedDomain(addresses, now);
+        }
+
+        boolean isFresh(long now) {
+            return now - resolvedAt < 5 * 60 * 1000;
+        }
+
+        String getAddress() {
+            return addresses.get(addresses.size() == 1 ? 0 : Utilities.random.nextInt(addresses.size()));
         }
     }
 
@@ -996,9 +1011,8 @@ public class ConnectionsManager extends BaseController {
     public static void getHostByName(String hostName, long address) {
         AndroidUtilities.runOnUIThread(() -> {
             ResolvedDomain resolvedDomain = dnsCache.get(hostName);
-            if (resolvedDomain != null && SystemClock.elapsedRealtime() - resolvedDomain.ttl < 5 * 60 * 1000) {
-                String addr = resolvedDomain.getAddress();
-                native_onHostNameResolved(hostName, address, addr, ProxyUtil.isIpv6Address(addr));
+            if (resolvedDomain != null && resolvedDomain.isFresh(SystemClock.elapsedRealtime())) {
+                native_onHostNameResolved(hostName, address, resolvedDomain.getAddress());
             } else {
                 ResolveHostByNameTask task = resolvingHostnameTasks.get(hostName);
                 if (task == null) {
@@ -1007,7 +1021,7 @@ public class ConnectionsManager extends BaseController {
                         task.executeOnExecutor(DNS_THREAD_POOL_EXECUTOR, null, null, null);
                     } catch (Throwable e) {
                         FileLog.e(e);
-                        native_onHostNameResolved(hostName, address, "", false);
+                        native_onHostNameResolved(hostName, address, "");
                         return;
                     }
                     resolvingHostnameTasks.put(hostName, task);
@@ -1115,7 +1129,7 @@ public class ConnectionsManager extends BaseController {
     public static native void native_setPushConnectionEnabled(int currentAccount, boolean value);
     public static native void native_applyDnsConfig(int currentAccount, long address, String phone, int date);
     public static native long native_checkProxy(int currentAccount, String address, int port, String username, String password, String secret, RequestTimeDelegate requestTimeDelegate);
-    public static native void native_onHostNameResolved(String host, long address, String ip, boolean ipv6);
+    public static native void native_onHostNameResolved(String host, long address, String ip);
     public static native void native_discardConnection(int currentAccount, int datacenterId, int connectionType);
     public static native void native_failNotRunningRequest(int currentAccount, int token);
     public static native void native_receivedIntegrityCheckClassic(int currentAccount, int requestToken, String nonce, String token);
@@ -1258,7 +1272,7 @@ public class ConnectionsManager extends BaseController {
             } catch (Exception e) {
                 FileLog.e(e);
             }
-            return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+            return ResolvedDomain.create(addresses, SystemClock.elapsedRealtime());
         }
 
         protected ResolvedDomain doInBackground(Void... voids) {
@@ -1301,7 +1315,7 @@ public class ConnectionsManager extends BaseController {
                         for (int a = 0; a < len; a++) {
                             addresses.add(array.getJSONObject(a).getString("data"));
                         }
-                        return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+                        return ResolvedDomain.create(addresses, SystemClock.elapsedRealtime());
                     }
                 }
                 done = true;
@@ -1328,7 +1342,7 @@ public class ConnectionsManager extends BaseController {
                     InetAddress address = InetAddress.getByName(currentHostName);
                     ArrayList<String> addresses = new ArrayList<>(1);
                     addresses.add(address.getHostAddress());
-                    return new ResolvedDomain(addresses, SystemClock.elapsedRealtime());
+                    return ResolvedDomain.create(addresses, SystemClock.elapsedRealtime());
                 } catch (Exception e) {
                     FileLog.e(e, false);
                 }
@@ -1338,18 +1352,15 @@ public class ConnectionsManager extends BaseController {
 
         @Override
         protected void onPostExecute(final ResolvedDomain result) {
+            resolvingHostnameTasks.remove(currentHostName);
             if (result != null) {
                 dnsCache.put(currentHostName, result);
-                for (int a = 0, N = addresses.size(); a < N; a++) {
-                    String address = result.getAddress();
-                    native_onHostNameResolved(currentHostName, addresses.get(a), address, ProxyUtil.isIpv6Address(address));
-                }
             } else {
-                for (int a = 0, N = addresses.size(); a < N; a++) {
-                    native_onHostNameResolved(currentHostName, addresses.get(a), "", false);
-                }
+                dnsCache.remove(currentHostName);
             }
-            resolvingHostnameTasks.remove(currentHostName);
+            for (int a = 0, N = addresses.size(); a < N; a++) {
+                native_onHostNameResolved(currentHostName, addresses.get(a), result == null ? "" : result.getAddress());
+            }
         }
     }
 

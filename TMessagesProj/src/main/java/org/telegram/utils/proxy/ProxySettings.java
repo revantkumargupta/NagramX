@@ -91,12 +91,12 @@ public final class ProxySettings {
     }
 
     public boolean isValid() {
-        if (TextUtils.isEmpty(address)) {
+        if (address.isEmpty()) {
             return false;
         }
         return type == Type.WEB
                 ? isValidWebAddress(address) && isValidWebProxySecret(secret)
-                : port > 0;
+                : port > 0 && port <= 65535;
     }
 
     public String getLink() {
@@ -313,7 +313,7 @@ public final class ProxySettings {
                     .setPassword(uri.getQueryParameter("pass"))
                     .setSecret(secret)
                     .build();
-            return type != Type.WEB || settings.isValid() ? settings : null;
+            return settings.isValid() ? settings : null;
         } catch (Exception ignore) {
             return null;
         }
