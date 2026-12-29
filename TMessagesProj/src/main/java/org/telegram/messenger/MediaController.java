@@ -74,6 +74,7 @@ import android.widget.ImageView;
 import androidx.annotation.Nullable;
 import androidx.annotation.RequiresApi;
 import androidx.annotation.OptIn;
+import androidx.annotation.WorkerThread;
 import androidx.exifinterface.media.ExifInterface;
 
 import androidx.media3.common.C;
@@ -6090,6 +6091,27 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             return MediaFileExport.writeFile(target, output ->
                     MediaFileExport.copy(input, output, input.getChannel().size(), cancelled, progress));
         }
+    }
+
+    @WorkerThread
+    public static boolean savePngToGallery(Bitmap bitmap) throws IOException {
+        String name = AndroidUtilities.generateFileName(0, "png");
+        String folder = NekoConfig.customSavePath.String();
+        MediaFileExport.Writer writer = output -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, output);
+        if (Build.VERSION.SDK_INT >= 29) {
+            ContentValues values = new ContentValues();
+            values.put(MediaStore.MediaColumns.RELATIVE_PATH, new File(Environment.DIRECTORY_PICTURES, folder) + File.separator);
+            values.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            values.put(MediaStore.MediaColumns.MIME_TYPE, "image/png");
+            return saveToCollection(MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY), values, writer) != null;
+        }
+        File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES);
+        if (!TextUtils.isEmpty(folder)) dir = new File(dir, folder);
+        dir.mkdirs();
+        File saved = MediaFileExport.writeFile(new File(dir, name), writer);
+        if (saved == null) return false;
+        AndroidUtilities.addMediaToGallery(saved);
+        return true;
     }
 
     @RequiresApi(29)

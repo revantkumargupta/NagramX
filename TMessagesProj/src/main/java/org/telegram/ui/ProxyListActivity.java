@@ -429,11 +429,7 @@ public class ProxyListActivity extends BaseFragment implements NotificationCente
         otherItem.addSubItem(na_menu_delete_all, LocaleController.getString("DeleteAllServer", R.string.DeleteAllServer)).setOnClickListener((v) -> AlertUtil.showConfirm(getParentActivity(),
                 LocaleController.getString("DeleteAllServer", R.string.DeleteAllServer),
                 R.drawable.msg_delete, LocaleController.getString("Delete", R.string.Delete),
-                true, () -> {
-                    SharedConfig.deleteAllProxy();
-                    useProxySettings = false;
-                    updateRows();
-                })
+                true, this::deleteAllProxies)
         );
         otherItem.addSubItem(na_menu_delete_unavailable, LocaleController.getString("DeleteUnavailableServer", R.string.DeleteUnavailableServer)).setOnClickListener((v) -> {
             AlertUtil.showConfirm(getParentActivity(),
@@ -537,20 +533,7 @@ public class ProxyListActivity extends BaseFragment implements NotificationCente
                 builder.setMessage(getString(R.string.DeleteAllProxiesConfirm));
                 builder.setNegativeButton(getString(R.string.Cancel), null);
                 builder.setTitle(getString(R.string.DeleteProxyTitle));
-                builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> {
-                    for (SharedConfig.ProxyInfo info : proxyList) {
-                        SharedConfig.deleteProxy(info);
-                    }
-                    useProxySettings = false;
-                    NotificationCenter.getGlobalInstance().removeObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
-                    NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
-                    NotificationCenter.getGlobalInstance().addWeakObserver(ProxyListActivity.this, NotificationCenter.proxySettingsChanged);
-                    updateRows();
-                    if (listAdapter != null) {
-                        listAdapter.notifyItemChanged(useProxyRow, ListAdapter.PAYLOAD_CHECKED_CHANGED);
-                        listAdapter.clearSelected();
-                    }
-                });
+                builder.setPositiveButton(getString(R.string.Delete), (dialog, which) -> deleteAllProxies());
                 AlertDialog dialog = builder.create();
                 showDialog(dialog);
                 TextView button = (TextView) dialog.getButton(DialogInterface.BUTTON_POSITIVE);
@@ -649,6 +632,14 @@ public class ProxyListActivity extends BaseFragment implements NotificationCente
             return false;
         }
         return super.onBackPressed(invoked);
+    }
+
+    private void deleteAllProxies() {
+        SharedConfig.deleteAllProxy();
+        if (listAdapter != null) {
+            listAdapter.clearSelected();
+        }
+        NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged);
     }
 
     private void updateRows() {

@@ -15,7 +15,7 @@ import android.graphics.Color
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.os.Environment
+import android.os.Build
 import android.util.Base64
 import android.view.Gravity
 import android.view.View
@@ -37,14 +37,16 @@ import org.telegram.messenger.AndroidUtilities
 import org.telegram.messenger.ApplicationLoader
 import org.telegram.messenger.FileLog
 import org.telegram.messenger.LocaleController.getString
+import org.telegram.messenger.MediaController
 import org.telegram.messenger.NotificationCenter
 import org.telegram.messenger.R
 import org.telegram.messenger.SharedConfig
 import org.telegram.messenger.TelegramQRCodeWriter
+import org.telegram.messenger.Utilities
 import org.telegram.messenger.browser.Browser
 import tw.nekomimi.nekogram.ui.BottomBuilder
 import tw.nekomimi.nekogram.utils.AlertUtil.showToast
-import java.io.File
+import xyz.nextalone.nagram.NaConfig
 
 
 object ProxyUtil {
@@ -54,37 +56,33 @@ object ProxyUtil {
     @JvmStatic
     fun registerNetworkCallback() {
         if (networkCallbackRegistered) return
-        networkCallbackRegistered = true
+        val manager = ApplicationLoader.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var lastVpn: Boolean? = null
 
-        val connectivityManager = ApplicationLoader.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-        val networkCallback: ConnectivityManager.NetworkCallback =
-            object : ConnectivityManager.NetworkCallback() {
-                override fun onAvailable(network: Network) {
-                    val networkCapabilities =
-                        connectivityManager.getNetworkCapabilities(network) ?: return
-                    val vpn = networkCapabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                    if (!vpn) {
-                        if (SharedConfig.currentProxy == null) {
-                            if (!SharedConfig.proxyList.isEmpty()) {
-                                SharedConfig.setCurrentProxy(SharedConfig.proxyList[0])
-                            } else {
-                                return
-                            }
-                        }
-                    }
-                    if ((SharedConfig.isProxyEnabled() && vpn) || (!SharedConfig.isProxyEnabled() && !vpn)) {
-                        SharedConfig.setProxyEnable(!vpn)
-                        AndroidUtilities.runOnUIThread {
-                            NotificationCenter.getGlobalInstance()
-                                .postNotificationName(NotificationCenter.proxySettingsChanged)
-                        }
-                    }
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (!NaConfig.disableProxyWhenVpnEnabled.Bool()) {
+                    lastVpn = null
+                    return
+                }
+                val vpn = capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+                if (vpn == lastVpn) return
+                lastVpn = vpn
+                val enabled = SharedConfig.isProxyEnabled()
+                if (!vpn && SharedConfig.currentProxy == null) {
+                    SharedConfig.proxyList.firstOrNull { it.settings.isValid }?.let { SharedConfig.setCurrentProxy(it) }
+                } else if (enabled == vpn) {
+                    SharedConfig.setProxyEnable(!vpn)
                 }
             }
-
+        }
         try {
-            connectivityManager.registerDefaultNetworkCallback(networkCallback)
-        } catch (_: Exception) {}
+            // Read and update the same list as the proxy screen on its UI thread.
+            manager.registerDefaultNetworkCallback(callback, ApplicationLoader.applicationHandler)
+            networkCallbackRegistered = true
+        } catch (e: Exception) {
+            FileLog.e(e)
+        }
     }
 
     @JvmStatic
@@ -142,39 +140,7 @@ object ProxyUtil {
 
                         )) { i, _, _ ->
 
-                            if (i == 0) {
-
-                                if (ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
-
-                                    getOwnerActivity(ctx).requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 4)
-
-                                    return@addItems
-
-                                }
-
-                                val saveTo = File(Environment.getExternalStorageDirectory(), "${Environment.DIRECTORY_PICTURES}/share_${text.hashCode()}.jpg")
-
-                                saveTo.parentFile?.mkdirs()
-
-                                runCatching {
-
-                                    saveTo.createNewFile()
-
-                                    saveTo.outputStream().use {
-
-                                        loadBitmapFromView(root).compress(Bitmap.CompressFormat.JPEG, 100, it)
-
-                                    }
-
-                                    AndroidUtilities.addMediaToGallery(saveTo.path)
-                                    showToast(getString(R.string.PhotoSavedHint))
-
-                                }.onFailure {
-                                    FileLog.e(it)
-                                    showToast(it)
-                                }
-
-                            }
+                            if (i == 0) saveQrCode(root)
 
                         }
 
@@ -201,10 +167,35 @@ object ProxyUtil {
 
     }
 
+    private fun saveQrCode(root: View) {
+        val ctx = root.context
+        if (Build.VERSION.SDK_INT < 29 && ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            AndroidUtilities.findActivity(ctx)?.requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 4)
+            return
+        }
+        val snapshot = runCatching { loadBitmapFromView(root) }.getOrElse {
+            FileLog.e(it)
+            showToast(getString(R.string.ErrorOccurred))
+            return
+        }
+        Utilities.globalQueue.postRunnable {
+            val saved = try {
+                MediaController.savePngToGallery(snapshot)
+            } catch (e: Exception) {
+                FileLog.e(e)
+                false
+            } finally {
+                snapshot.recycle()
+            }
+            AndroidUtilities.runOnUIThread {
+                showToast(getString(if (saved) R.string.PhotoSavedHint else R.string.ErrorOccurred))
+            }
+        }
+    }
+
     private fun loadBitmapFromView(v: View): Bitmap {
         val b = createBitmap(v.width, v.height)
         val c = Canvas(b)
-        v.layout(v.left, v.top, v.right, v.bottom)
         v.draw(c)
         return b
     }

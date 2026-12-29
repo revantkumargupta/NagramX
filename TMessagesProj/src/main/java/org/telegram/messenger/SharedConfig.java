@@ -464,7 +464,7 @@ public class SharedConfig {
     }
 
     private static boolean proxyListLoaded;
-    public static ProxyInfo currentProxy;
+    public static volatile ProxyInfo currentProxy;
 
     public static void saveConfig() {
         synchronized (sync) {
@@ -571,7 +571,8 @@ public class SharedConfig {
             passportConfigHash = preferences.getInt("passportConfigHash", 0);
             storageCacheDir = preferences.getString("storageCacheDir", null);
             proxyRotationEnabled = preferences.getBoolean("proxyRotationEnabled", false);
-            proxyRotationTimeout = preferences.getInt("proxyRotationTimeout", ProxyRotationController.DEFAULT_TIMEOUT_INDEX);
+            proxyRotationTimeout = ProxyRotationController.validTimeoutIndex(
+                    preferences.getInt("proxyRotationTimeout", ProxyRotationController.DEFAULT_TIMEOUT_INDEX));
             String authKeyString = preferences.getString("pushAuthKey", null);
             if (!TextUtils.isEmpty(authKeyString)) {
                 pushAuthKey = Base64.decode(authKeyString, Base64.DEFAULT);
@@ -1458,35 +1459,24 @@ public class SharedConfig {
     }
 
     public static void setProxyEnable(boolean enable) {
-        if (enable && currentProxy == null) {
-            enable = false;
-        }
-
+        final ProxyInfo finalInfo = currentProxy;
+        final boolean finalEnable = enable && finalInfo != null && finalInfo.settings.isValid();
         SharedPreferences preferences = MessagesController.getGlobalMainSettings();
-        preferences.edit().putBoolean("proxy_enabled", enable).apply();
+        preferences.edit().putBoolean("proxy_enabled", finalEnable).apply();
 
-        ProxyInfo finalInfo = currentProxy;
-        boolean finalEnable = enable;
         Utilities.globalQueue.postRunnable(() -> {
-            if (finalEnable) {
-                ConnectionsManager.setProxySettings(true, finalInfo.settings);
-            } else {
-                ConnectionsManager.setProxySettings(false, null);
-            }
+            if (currentProxy != finalInfo || preferences.getBoolean("proxy_enabled", false) != finalEnable) return;
+            ConnectionsManager.setProxySettings(finalEnable, finalEnable ? finalInfo.settings : null);
             AndroidUtilities.runOnUIThread(() -> NotificationCenter.getGlobalInstance().postNotificationName(NotificationCenter.proxySettingsChanged));
-
         });
-
     }
 
     public static void setCurrentProxy(@Nullable ProxyInfo info) {
         currentProxy = info;
-        MessagesController.getGlobalMainSettings().edit()
-                .putInt("current_proxy", info == null ? 0 : info.hashCode())
-                .apply();
-
+        SharedPreferences.Editor editor = MessagesController.getGlobalMainSettings().edit();
+        (info == null ? ProxySettings.EMPTY : info.settings).toSharedPreferences(editor);
+        editor.remove("current_proxy").apply();
         setProxyEnable(info != null);
-
     }
 
     public static void loadProxyList() {
@@ -1610,17 +1600,14 @@ public class SharedConfig {
     }
 
     public static void deleteAllProxy() {
-
-        setCurrentProxy(null);
-
-        proxyListLoaded = false;
-
+        currentProxy = null;
         proxyList.clear();
-
-        saveProxyList();
-
-        loadProxyList();
-
+        proxyListLoaded = true;
+        // loadProxyList restores the selected entry even when the list is empty.
+        SharedPreferences.Editor editor = MessagesController.getGlobalMainSettings().edit();
+        ProxySettings.EMPTY.toSharedPreferences(editor);
+        editor.remove("current_proxy").remove("proxy_list").putBoolean("proxy_enabled", false).apply();
+        ConnectionsManager.setProxySettings(false, null);
     }
 
     public static void checkSaveToGalleryFiles() {
