@@ -629,7 +629,9 @@ extern "C" JNIEXPORT jlong JNICALL Java_org_telegram_ui_Components_AnimatedFileN
                  */
             }
         }
-        dataArr[5] = (int32_t) fps;
+        // The animation scheduler needs a positive integral rate. Truncation
+        // turns 29.97 into 29 and prevents sub-1 fps clips from ticking at all.
+        dataArr[5] = fps >= 1.0 ? (int32_t) std::round(fps) : 1;
         //(int32_t) (1000 * info->video_stream->duration * av_q2d(info->video_stream->time_base));
         env->ReleaseIntArrayElements(data, dataArr, 0);
     }
@@ -979,7 +981,7 @@ extern "C" JNIEXPORT jint JNICALL Java_org_telegram_ui_Components_AnimatedFileNa
 
     if (st == VideoFrameReader::Status::Eof || pastEnd) {
         if (!loop) {
-            return 0;
+            return -1; // AnimatedFileNative.FRAME_END, distinct from a temporary miss.
         }
         if (!info->reader->seek(startPts)) {
             return 0;

@@ -26,6 +26,7 @@ import android.graphics.Shader;
 import android.graphics.Xfermode;
 import android.graphics.drawable.Animatable;
 import android.graphics.drawable.BitmapDrawable;
+import android.os.Looper;
 import android.util.Log;
 import android.view.View;
 
@@ -69,7 +70,7 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
     private int lastTimeStamp;
     private int invalidateAfter = 50;
     private final int[] metaData = new int[8];
-    private Runnable loadFrameTask;
+    private volatile Runnable loadFrameTask;
     private boolean isStaticVideoDetected;
 
     private final ArrayList<AnimatedFileBuffer> unusedBuffers = new ArrayList<>();
@@ -78,7 +79,9 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
     private AnimatedFileBuffer nextRenderingBuffer2;
     private AnimatedFileBuffer backgroundBuffer;
 
-    private boolean destroyWhenDone;
+    private volatile boolean playbackEnded;
+    private boolean retryPending;
+    private int retryDelayMs;
     private boolean decoderCreated;
     private boolean decodeSingleFrame;
     private boolean singleFrameDecoded;
@@ -145,17 +148,43 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
 
     private static final ScheduledThreadPoolExecutor executor = new ScheduledThreadPoolExecutor(8, new ThreadPoolExecutor.DiscardPolicy());
 
-    private final Runnable uiRunnableNoFrame = this::uiRunnableNoFrameImpl;
+    private final Runnable uiRunnableNoFrame = () -> onFrameUnavailable(false);
+    private final Runnable uiRunnableEnd = () -> onFrameUnavailable(true);
+    private final Runnable retryFrame = () -> {
+        retryPending = false;
+        scheduleNextGetFrame();
+    };
 
     @UiThread
-    private void uiRunnableNoFrameImpl() {
-        chekDestroyDecoder();
+    private boolean finishFrameTask() {
         loadFrameTask = null;
+        if (isRecycled) {
+            releaseFrameResources();
+            return false;
+        }
+        chekDestroyDecoder();
+        return true;
+    }
+
+    @UiThread
+    private void onFrameUnavailable(boolean endOfStream) {
+        if (!finishFrameTask()) return;
         if (pendingSeekToUI >= 0 && pendingSeekTo == -1) {
             pendingSeekToUI = -1;
             invalidateAfter = 0;
         }
-        scheduleNextGetFrame();
+        if (endOfStream && pendingSeekTo >= 0) {
+            scheduleNextGetFrame();
+        } else if (endOfStream) {
+            playbackEnded = true;
+            // The last decoded frame may still be waiting for its display tick.
+            if (nextRenderingBuffer == null) stop();
+        } else if (canLoadFrames() && !generatingCache && !retryPending) {
+            // A delayed read must not spin the worker and UI queues.
+            retryDelayMs = Math.min(500, Math.max(32, retryDelayMs * 2));
+            retryPending = true;
+            AndroidUtilities.runOnUIThread(retryFrame, retryDelayMs);
+        }
         invalidateInternal();
     }
 
@@ -166,13 +195,11 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
 
     @UiThread
     private void uiRunnableGenerateCacheImpl() {
-        if (!isRecycled && !destroyWhenDone && !generatingCache && cacheGenRunnable == null) {
-            startTime = System.currentTimeMillis();
+        if (!isRecycled && !generatingCache && cacheGenRunnable == null) {
             if (RLottieDrawable.lottieCacheGenerateQueue == null) {
                 RLottieDrawable.createCacheGenQueue();
             }
             generatingCache = true;
-            loadFrameTask = null;
             BitmapsCache.incrementTaskCounter();
             RLottieDrawable.lottieCacheGenerateQueue.postRunnable(cacheGenRunnable = () -> {
                 try {
@@ -227,7 +254,18 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
 
     @UiThread
     private void uiRunnableImpl() {
-        chekDestroyDecoder();
+        if (!finishFrameTask()) return;
+        retryDelayMs = 0;
+        if (pendingSeekTo >= 0) {
+            // A newer seek arrived after the worker decoded this frame.
+            if (backgroundBuffer != null) {
+                unusedBuffers.add(backgroundBuffer);
+                backgroundBuffer = null;
+            }
+            forceDecodeAfterNextFrame = false;
+            scheduleNextGetFrame();
+            return;
+        }
         if (stream != null && pendingRemoveLoading) {
             FileLoader.getInstance(currentAccount).removeLoadingVideo(stream.getDocument(), false, false);
         }
@@ -241,8 +279,6 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
         } else {
             forceDecodeAfterNextFrame = false;
         }
-        loadFrameTask = null;
-
         if (pendingSeekToUI >= 0) {
             nextRenderingBuffer = backgroundBuffer;
             nextRenderingBuffer2 = null;
@@ -325,19 +361,19 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
             return;
         }
 
-        if (!decoderCreated && mDecoder == null) {
-            mDecoder = AnimatedFileNative.createDecoderFrom(path.getAbsolutePath(), metaData, currentAccount, streamFileSize, stream, false);
-            ptrFail = mDecoder == null && (!isWebmSticker || decoderTryCount > MAX_TRIES);
-            if (mDecoder != null && (metaData[0] > 3840 || metaData[1] > 3840)) {
-                mDecoder.recycle();
-                mDecoder = null;
-            }
-            adaptRenderingSize();
-            updateScaleFactor();
-            decoderCreated = !isWebmSticker || mDecoder != null || (decoderTryCount++) > MAX_TRIES;
-            AndroidUtilities.runOnUIThread(AnimatedFileDrawable.this::checkChoreographerInternal);
-        }
         try {
+            if (!decoderCreated && mDecoder == null) {
+                mDecoder = AnimatedFileNative.createDecoderFrom(path.getAbsolutePath(), metaData, currentAccount, streamFileSize, stream, false);
+                if (mDecoder != null && (metaData[0] <= 0 || metaData[1] <= 0 || metaData[0] > 3840 || metaData[1] > 3840)) {
+                    mDecoder.recycle();
+                    mDecoder = null;
+                }
+                decoderCreated = !isWebmSticker || mDecoder != null || (decoderTryCount++) > MAX_TRIES;
+                ptrFail = mDecoder == null && decoderCreated;
+                adaptRenderingSize();
+                updateScaleFactor();
+                AndroidUtilities.runOnUIThread(AnimatedFileDrawable.this::checkChoreographerInternal);
+            }
             if (bitmapsCache != null) {
                 if (backgroundBuffer == null) {
                     if (!unusedBuffers.isEmpty()) {
@@ -369,57 +405,47 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
                 return;
             }
 
-            if (mDecoder != null || metaData[0] == 0 || metaData[1] == 0) {
-                if (backgroundBuffer == null && metaData[0] > 0 && metaData[1] > 0) {
-                    try {
-                        if (!unusedBuffers.isEmpty()) {
-                            backgroundBuffer = unusedBuffers.remove(0);
-                        } else {
-                            backgroundBuffer = AnimatedFileBuffer.of((int) (metaData[0] * scaleFactor), (int) (metaData[1] * scaleFactor));
-                        }
-                    } catch (Throwable e) {
-                        FileLog.e(e);
-                    }
-                }
-                boolean seekWas = false;
-                if (pendingSeekTo >= 0) {
-                    metaData[3] = (int) pendingSeekTo;
-                    long seekTo = pendingSeekTo;
-                    synchronized (sync) {
-                        pendingSeekTo = -1;
-                    }
-                    seekWas = true;
-                    if (stream != null) {
-                        stream.reset();
-                    }
-                    mDecoder.seekToMs(seekTo, true);
-                }
-                if (backgroundBuffer != null) {
-                    lastFrameDecodeTime = System.currentTimeMillis();
-
-                    if (mDecoder.getVideoFrame(backgroundBuffer.bitmap, false, startTime, endTime, loop) == 0) {
-                        AndroidUtilities.runOnUIThread(uiRunnableNoFrame);
-                        return;
-                    }
-                    if (!isStaticVideoDetected) {
-                        isStaticVideoDetected = mDecoder.isStaticVideoDetected();
-                    }
-                    if (metaData[3] < lastTimeStamp) {
-                        isRestarted = true;
-                    }
-                    if (seekWas) {
-                        lastTimeStamp = metaData[3];
-                    }
-
-                    backgroundBuffer.time = metaData[3];
-                    backgroundBuffer.opaque = mDecoder.isLastFrameOpaque();
-                }
-            } else {
+            if (mDecoder == null || metaData[0] <= 0 || metaData[1] <= 0) {
                 AndroidUtilities.runOnUIThread(uiRunnableNoFrame);
                 return;
             }
+            if (backgroundBuffer == null) {
+                backgroundBuffer = unusedBuffers.isEmpty()
+                        ? AnimatedFileBuffer.of((int) (metaData[0] * scaleFactor), (int) (metaData[1] * scaleFactor))
+                        : unusedBuffers.remove(0);
+            }
+            long seekTo = -1;
+            if (pendingSeekTo >= 0) {
+                synchronized (sync) {
+                    seekTo = pendingSeekTo;
+                    pendingSeekTo = -1;
+                }
+                metaData[3] = (int) seekTo;
+                if (stream != null) {
+                    stream.reset();
+                }
+                mDecoder.seekToMs(seekTo, true);
+            }
+            lastFrameDecodeTime = System.currentTimeMillis();
+            int result = mDecoder.getPlaybackFrame(backgroundBuffer.bitmap, startTime, endTime, loop);
+            if (result <= 0) {
+                AndroidUtilities.runOnUIThread(result == AnimatedFileNative.FRAME_END ? uiRunnableEnd : uiRunnableNoFrame);
+                return;
+            }
+            if (!isStaticVideoDetected) {
+                isStaticVideoDetected = mDecoder.isStaticVideoDetected();
+            }
+            if (seekTo >= 0) {
+                lastTimeStamp = metaData[3];
+            } else if (metaData[3] < lastTimeStamp) {
+                isRestarted = true;
+            }
+            backgroundBuffer.time = metaData[3];
+            backgroundBuffer.opaque = mDecoder.isLastFrameOpaque();
         } catch (Throwable e) {
             FileLog.e(e);
+            AndroidUtilities.runOnUIThread(uiRunnableNoFrame);
+            return;
         }
         AndroidUtilities.runOnUIThread(uiRunnable);
     }
@@ -648,9 +674,9 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
 
     public void seekTo(long ms, boolean removeLoading, boolean force) {
         synchronized (sync) {
+            playbackEnded = false;
             pendingSeekTo = ms;
             pendingSeekToUI = ms;
-            scheduledForSeek = false;
             if (mDecoder != null) {
                 mDecoder.prepareToSeek();
             }
@@ -662,10 +688,12 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
             if (force && decodeSingleFrame) {
                 singleFrameDecoded = false;
                 if (loadFrameTask == null) {
-                    scheduleNextGetFrame(false, true);
+                    AndroidUtilities.executeOnUIThread(scheduleAfterSeek);
                 } else {
                     forceDecodeAfterNextFrame = true;
                 }
+            } else if (isRunning) {
+                AndroidUtilities.executeOnUIThread(scheduleAfterSeek);
             }
         }
     }
@@ -689,45 +717,7 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
             cacheGenRunnable = null;
         }
         if (loadFrameTask == null) {
-            if (mDecoder != null) {
-                mDecoder.recycle();
-                mDecoder = null;
-            }
-
-            ArrayList<Bitmap> bitmapToRecycle = new ArrayList<>();
-            if (renderingBuffer != null) {
-                bitmapToRecycle.add(renderingBuffer.bitmap);
-            }
-            if (nextRenderingBuffer != null) {
-                bitmapToRecycle.add(nextRenderingBuffer.bitmap);
-            }
-            if (nextRenderingBuffer2 != null) {
-                bitmapToRecycle.add(nextRenderingBuffer2.bitmap);
-            }
-            if (backgroundBuffer != null) {
-                bitmapToRecycle.add(backgroundBuffer.bitmap);
-            }
-            for (AnimatedFileBuffer buffer : unusedBuffers) {
-                if (buffer != null) {
-                    bitmapToRecycle.add(buffer.bitmap);
-                }
-            }
-
-          //  unusedBuffers.remove(backgroundBuffer);
-            unusedBuffers.clear();
-            renderingBuffer = null;
-            nextRenderingBuffer = null;
-            nextRenderingBuffer2 = null;
-            backgroundBuffer = null;
-
-            if (decodeQueue != null) {
-                decodeQueue.recycle();
-                decodeQueue = null;
-            }
-            getPaint().setShader(null);
-            AndroidUtilities.recycleBitmaps(bitmapToRecycle);
-        } else {
-            destroyWhenDone = true;
+            releaseFrameResources();
         }
         if (stream != null) {
             stream.cancel(true);
@@ -735,6 +725,47 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
         }
         // recycle() is also called from ImageLoader / finalizer threads, parents may only be invalidated on the UI thread
         AndroidUtilities.executeOnUIThread(this::invalidateInternal);
+    }
+
+    // A recycle from ImageLoader may race with a frame completing on the UI
+    // thread. Release the decoder only after the worker has finished writing.
+    private synchronized void releaseFrameResources() {
+        if (mDecoder != null) {
+            mDecoder.recycle();
+            mDecoder = null;
+        }
+
+        ArrayList<Bitmap> bitmapToRecycle = new ArrayList<>();
+        if (renderingBuffer != null) {
+            bitmapToRecycle.add(renderingBuffer.bitmap);
+        }
+        if (nextRenderingBuffer != null) {
+            bitmapToRecycle.add(nextRenderingBuffer.bitmap);
+        }
+        if (nextRenderingBuffer2 != null) {
+            bitmapToRecycle.add(nextRenderingBuffer2.bitmap);
+        }
+        if (backgroundBuffer != null) {
+            bitmapToRecycle.add(backgroundBuffer.bitmap);
+        }
+        for (AnimatedFileBuffer buffer : unusedBuffers) {
+            if (buffer != null) {
+                bitmapToRecycle.add(buffer.bitmap);
+            }
+        }
+
+        unusedBuffers.clear();
+        renderingBuffer = null;
+        nextRenderingBuffer = null;
+        nextRenderingBuffer2 = null;
+        backgroundBuffer = null;
+
+        if (decodeQueue != null) {
+            decodeQueue.recycle();
+            decodeQueue = null;
+        }
+        getPaint().setShader(null);
+        AndroidUtilities.recycleBitmaps(bitmapToRecycle);
     }
 
     public void resetStream(boolean stop) {
@@ -775,9 +806,10 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
     @Override
     @AnyThread
     public void start() {
-        if (isRunning || parents.isEmpty()) {
+        if (isRecycled || isRunning || parents.isEmpty()) {
             return;
         }
+        if (playbackEnded) seekTo(getStartTime(), false);
         isRunning = true;
         isPaused = false;
         scheduleNextGetFrame();
@@ -818,17 +850,41 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
 
     @AnyThread
     private void scheduleNextGetFrame() {
-        scheduleNextGetFrame(true, false);
+        AndroidUtilities.executeOnUIThread(scheduleFrame);
     }
-    private boolean scheduledForSeek;
 
-    @AnyThread  // maybe ui thread only
-    private void scheduleNextGetFrame(boolean wait, boolean cancel) {
-        final boolean ignoreScheduleNext = loadFrameTask != null && !cancel
-            || (!PRERENDER_FRAME || nextRenderingBuffer2 != null && !(!scheduledForSeek && pendingSeekToUI >= 0)) && nextRenderingBuffer != null
+    private final Runnable scheduleFrame = this::scheduleFrameOnUiThread;
+    private final Runnable scheduleAfterSeek = () -> {
+        if (retryPending) {
+            AndroidUtilities.cancelRunOnUIThread(retryFrame);
+            retryPending = false;
+            retryDelayMs = 0;
+        }
+        scheduleFrameOnUiThread();
+    };
+
+    @UiThread
+    private void scheduleFrameOnUiThread() {
+        // The shared dispatch pool collects tasks on the main thread. Recheck
+        // state here in case a seek, stop or recycle overtook a background post.
+        if (isRecycled || loadFrameTask != null || retryPending) return;
+        if (pendingSeekTo >= 0) {
+            playbackEnded = false;
+            // Old frames cannot be displayed while a seek is pending. Make
+            // room for its result even if the pre-render queue was full.
+            if (nextRenderingBuffer != null) {
+                unusedBuffers.add(nextRenderingBuffer);
+                nextRenderingBuffer = null;
+            }
+            if (nextRenderingBuffer2 != null) {
+                unusedBuffers.add(nextRenderingBuffer2);
+                nextRenderingBuffer2 = null;
+            }
+        }
+        final boolean ignoreScheduleNext = playbackEnded
+            || (!PRERENDER_FRAME || nextRenderingBuffer2 != null) && nextRenderingBuffer != null
             || renderingBuffer != null && isStaticVideoDetected
             || !canLoadFrames()
-            || destroyWhenDone
             || !isRunning && (!decodeSingleFrame || singleFrameDecoded)
             || parents.isEmpty()
             || generatingCache;
@@ -842,21 +898,14 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
             if (limitFps) {
                 DispatchQueuePoolBackground.execute(loadFrameTask = loadFrameRunnable);
             } else {
-                if (cancel && loadFrameTask != null) {
-                    executor.remove(loadFrameTask);
-                }
                 executor.execute(loadFrameTask = loadFrameRunnable);
             }
         } else {
             if (decodeQueue == null) {
                 decodeQueue = new DispatchQueue("decodeQueue" + this);
             }
-            if (cancel && loadFrameTask != null) {
-                decodeQueue.cancelRunnable(loadFrameTask);
-            }
             decodeQueue.postRunnable(loadFrameTask = loadFrameRunnable, 0);
         }
-        scheduledForSeek = true;
     }
 
     public boolean isLoadingStream() {
@@ -925,7 +974,7 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
 
     @AnyThread
     public void drawInternal(Canvas canvas, boolean drawInBackground, long currentTime, int threadIndex) {
-        if (!canLoadFrames() || destroyWhenDone) {
+        if (!canLoadFrames() || isRecycled) {
             return;
         }
 
@@ -936,7 +985,7 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
         final RectF rect = drawInBackground ? dstRectBackground[threadIndex] : dstRect;
         final Paint paint = drawInBackground ? backgroundPaint[threadIndex] : getPaint();
 
-        if (!drawInBackground) {
+        if (!drawInBackground && Looper.myLooper() == Looper.getMainLooper()) {
             updateCurrentFrame(currentTime, false);
         }
 
@@ -1338,6 +1387,7 @@ public final class AnimatedFileDrawable extends BitmapDrawable implements Animat
         nextRenderingBuffer2 = null;
         lastFrameTime = now;
         swapBuffersAllowedByChoreographer = false;
+        if (playbackEnded && nextRenderingBuffer == null) stop();
     }
 
     public int getFps() {

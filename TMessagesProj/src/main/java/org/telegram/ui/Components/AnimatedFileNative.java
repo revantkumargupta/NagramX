@@ -68,7 +68,15 @@ public class AnimatedFileNative {
 
     public int getVideoFrame(Bitmap bitmap, boolean preview, float startTimeSeconds, float endTimeSeconds, boolean loop) {
         checkNotDestroyed();
-        return getVideoFrame(mNativePtr, bitmap, mMetaData, preview, startTimeSeconds, endTimeSeconds, loop);
+        // Thumbnail and export callers expect zero whenever no frame was written.
+        return Math.max(0, getVideoFrame(mNativePtr, bitmap, mMetaData, preview, startTimeSeconds, endTimeSeconds, loop));
+    }
+
+    static final int FRAME_END = -1;
+
+    int getPlaybackFrame(Bitmap bitmap, float startTimeSeconds, float endTimeSeconds, boolean loop) {
+        checkNotDestroyed();
+        return getVideoFrame(mNativePtr, bitmap, mMetaData, false, startTimeSeconds, endTimeSeconds, loop);
     }
 
     public void seekToMs(long ms, boolean precise) {
