@@ -1249,7 +1249,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
     };
 
-    private boolean audioRecorderPaused;
+    private volatile boolean audioRecorderPaused;
     private AudioRecord audioRecorder;
     public TLRPC.TL_document recordingAudio;
     private int recordingGuid = -1;
@@ -1272,7 +1272,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
 
 
     private ArrayList<ByteBuffer> recordBuffers = new ArrayList<>();
-    private ByteBuffer fileBuffer;
+    private volatile VoiceFrameBuffer voiceFrames;
     public int recordBufferSize = 1280;
     public int sampleRate = 48000;
     private int sendAfterDone;
@@ -1303,8 +1303,17 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     buffer = ByteBuffer.allocateDirect(recordBufferSize);
                     buffer.order(ByteOrder.nativeOrder());
                 }
-                buffer.rewind();
-                int len = audioRecorder.read(buffer, buffer.capacity());
+                buffer.clear();
+                int len;
+                try {
+                    len = audioRecorder.read(buffer, buffer.capacity());
+                } catch (RuntimeException e) {
+                    FileLog.e(e);
+                    recordBuffers.add(buffer);
+                    stopRecordingInternal(0, false, 0, false, 0);
+                    reportVoiceRecordingError(recordingCurrentAccount, recordingGuid);
+                    return;
+                }
                 if (len > 0) {
                     buffer.limit(len);
                     VoiceLiveTap.feed(buffer, len, sampleRate, VoiceLiveTap.SOURCE_LEGACY); // [VOICE-LIVE] live transcript tap (no-op without a sink)
@@ -1347,29 +1356,17 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     buffer.position(0);
                     final double amplitude = Math.sqrt(sum / len / 2);
                     final ByteBuffer finalBuffer = buffer;
-                    final boolean flush = len != buffer.capacity();
+                    final VoiceFrameBuffer frames = voiceFrames;
                     fileEncodingQueue.postRunnable(() -> {
-                        while (finalBuffer.hasRemaining()) {
-                            int oldLimit = -1;
-                            if (finalBuffer.remaining() > fileBuffer.remaining()) {
-                                oldLimit = finalBuffer.limit();
-                                finalBuffer.limit(fileBuffer.remaining() + finalBuffer.position());
+                        boolean ok = frames != null && frames.append(finalBuffer);
+                        recordQueue.postRunnable(() -> {
+                            recordBuffers.add(finalBuffer);
+                            if (!ok && frames == voiceFrames && audioRecorder != null) {
+                                FileLog.e("Failed to write voice message");
+                                stopRecordingInternal(0, false, 0, false, 0);
+                                reportVoiceRecordingError(recordingCurrentAccount, recordingGuid);
                             }
-                            fileBuffer.put(finalBuffer);
-                            if (fileBuffer.position() == fileBuffer.limit() || flush) {
-                                if (writeFrame(fileBuffer, !flush ? fileBuffer.limit() : finalBuffer.position()) != 0) {
-                                    fileBuffer.rewind();
-                                    recordTimeCount += fileBuffer.limit() / 2 / (sampleRate / 1000);
-                                    writtenFrame++;
-                                } else {
-                                    FileLog.e("writing frame failed");
-                                }
-                            }
-                            if (oldLimit != -1) {
-                                finalBuffer.limit(oldLimit);
-                            }
-                        }
-                        recordQueue.postRunnable(() -> recordBuffers.add(finalBuffer));
+                        });
                     });
                     recordQueue.postRunnable(recordRunnable);
                     AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(recordingCurrentAccount).postNotificationName(NotificationCenter.recordProgressChanged, recordingGuid, amplitude));
@@ -1581,8 +1578,6 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 FileLog.e(e);
             }
         });
-
-        fileBuffer = ByteBuffer.allocateDirect(1920);
 
         AndroidUtilities.runOnUIThread(() -> {
             for (int a = 0; a < UserConfig.MAX_ACCOUNT_COUNT; a++) {
@@ -5110,36 +5105,29 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         return audioRecorderPaused;
     }
 
-    private File joinRecord() {
-        return joinRecord(recordingPrevAudioFile, recordingAudioFile, recordingAudio);
-    }
-
-    private File joinRecord(File prevFile, File currentFile, TLRPC.TL_document document) {
-        if (prevFile != null && currentFile != null) {
-            File newFile = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_AUDIO), System.currentTimeMillis() + "_" + FileLoader.getAttachFileName(document)) {
-                @Override
-                public boolean delete() {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.e("delete voice file (joined)");
-                    }
-                    return super.delete();
-                }
-            };
-            if (joinOpusFiles(prevFile.getAbsolutePath(), currentFile.getAbsolutePath(), newFile.getAbsolutePath())) {
-                currentFile.delete();
-                if (currentFile == recordingAudioFile) {
-                    recordingAudioFile = newFile;
-                }
-                currentFile = newFile;
-            }
-            if (prevFile != null) {
-                prevFile.delete();
-                if (prevFile == recordingPrevAudioFile) {
-                    recordingPrevAudioFile = null;
-                }
-            }
+    private File joinRecord(File previous, File segment, TLRPC.TL_document document) {
+        if (previous == null) return segment;
+        File joined;
+        try {
+            joined = File.createTempFile("joined-", "_" + FileLoader.getAttachFileName(document),
+                    FileLoader.getDirectory(FileLoader.MEDIA_DIR_AUDIO));
+        } catch (IOException e) {
+            FileLog.e(e);
+            return null;
         }
-        return currentFile;
+        if (!joinOpusFiles(previous.getAbsolutePath(), segment.getAbsolutePath(), joined.getAbsolutePath())) {
+            // Keep the saved draft intact. Sending only the second take would lose the first.
+            joined.delete();
+            return null;
+        }
+        AutoDeleteMediaTask.lockFile(joined);
+        AutoDeleteMediaTask.unlockFile(previous);
+        AutoDeleteMediaTask.unlockFile(segment);
+        previous.delete();
+        segment.delete();
+        if (recordingAudioFile == segment) recordingAudioFile = joined;
+        if (recordingPrevAudioFile == previous) recordingPrevAudioFile = null;
+        return joined;
     }
 
     public void trimCurrentRecording(long startMs, long endMs, Runnable done) {
@@ -5154,32 +5142,104 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             }
             return;
         }
-        if (recordingAudioFile == null) {
-            if (done != null) {
-                AndroidUtilities.runOnUIThread(done);
-            }
-            return;
-        }
-        File newFile = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_AUDIO), System.currentTimeMillis() + "_" + FileLoader.getAttachFileName(recordingAudio)) {
-            @Override
-            public boolean delete() {
-                if (BuildVars.LOGS_ENABLED) {
-                    FileLog.e("delete voice file (trimmed)");
-                }
-                return super.delete();
-            }
-        };
+        final File source = recordingAudioFile;
+        final int account = recordingCurrentAccount;
+        final int guid = recordingGuid;
+        if (source == null) return;
         recordQueue.postRunnable(() -> {
-            if (cropOpusFile(recordingAudioFile.getAbsolutePath(), newFile.getAbsolutePath(), startMs, endMs)) {
-                if (recordingAudioFile != null) {
-                    recordingAudioFile.delete();
+            if (!audioRecorderPaused || source != recordingAudioFile || voiceFrames != null) return;
+            File trimmed = null;
+            try {
+                // The preview and the persisted voice draft still point to source.
+                // Replace its contents only once a complete trim is available.
+                trimmed = File.createTempFile("trimmed-", ".ogg", source.getAbsoluteFile().getParentFile());
+                if (!cropOpusFile(source.getPath(), trimmed.getPath(), startMs, endMs) || trimmed.length() == 0) {
+                    throw new IOException("Could not trim voice message");
                 }
-                recordingAudioFile = newFile;
+                if (source != recordingAudioFile) return;
+                if (!trimmed.renameTo(source)) throw new IOException("Could not replace voice draft");
                 recordTimeCount = endMs - startMs;
                 if (done != null) {
-                    AndroidUtilities.runOnUIThread(done);
+                    AndroidUtilities.runOnUIThread(() -> {
+                        if (source == recordingAudioFile && audioRecorderPaused) done.run();
+                    });
                 }
+            } catch (IOException | RuntimeException e) {
+                FileLog.e(e);
+                reportVoiceRecordingError(account, guid);
+            } finally {
+                if (trimmed != null) trimmed.delete();
             }
+        });
+    }
+
+    // The legacy native encoder is shared. Start it on recordQueue and drain it on
+    // fileEncodingQueue, after all of the microphone reads for this segment.
+    private void startLegacyRecorder(File target) throws IOException {
+        if (voiceFrames != null || audioRecorder != null) throw new IOException("Recorder is still active");
+        if (ApplicationLoader.applicationContext.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            throw new IOException("Microphone permission unavailable");
+        }
+        try {
+            if (startRecord(target.getPath(), sampleRate) == 0) throw new IOException("Cannot start voice encoder");
+            audioRecorder = new AudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, recordBufferSize);
+            if (audioRecorder.getState() != AudioRecord.STATE_INITIALIZED) throw new IOException("Microphone unavailable");
+            AudioEnhance.INSTANCE.initVoiceEnhance(audioRecorder);
+            audioRecorder.startRecording();
+            if (audioRecorder.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IOException("Microphone did not start");
+            voiceFrames = new VoiceFrameBuffer((frame, bytes) -> {
+                if (writeFrame(frame, bytes) == 0) return false;
+                recordTimeCount += bytes * 1000L / (2 * sampleRate);
+                writtenFrame++;
+                return true;
+            });
+        } catch (IOException | RuntimeException e) {
+            releaseLegacyMicrophone();
+            stopRecord();
+            throw e;
+        }
+    }
+
+    private void releaseLegacyMicrophone() {
+        AudioRecord recorder = audioRecorder;
+        audioRecorder = null;
+        try {
+            AudioEnhance.INSTANCE.releaseVoiceEnhance();
+        } catch (RuntimeException e) {
+            FileLog.e(e);
+        }
+        if (recorder != null) {
+            try {
+                recorder.release();
+            } catch (RuntimeException e) {
+                FileLog.e(e);
+            }
+        }
+    }
+
+    private File finishLegacySegment(VoiceFrameBuffer frames, File previous, File segment, TLRPC.TL_document document) {
+        if (frames == null || frames != voiceFrames) return null;
+        try {
+            try {
+                if (segment == null || !frames.finish()) return null;
+            } finally {
+                stopRecord();
+            }
+            // Joining uses the same native encoder. Keep this session active until it completes.
+            return joinRecord(previous, segment, document);
+        } finally {
+            voiceFrames = null;
+        }
+    }
+
+    private void reportVoiceRecordingError(int account, int guid) {
+        AndroidUtilities.runOnUIThread(() -> {
+            if (recordingGuid == guid && recordingCurrentAccount == account) {
+                requestRecordAudioFocus(false);
+                setBluetoothScoOn(false);
+            }
+            NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.recordStartError, guid);
         });
     }
 
@@ -5199,24 +5259,43 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             if (recordingAudio == null || recordingAudioFile == null) {
                 return;
             }
-            audioRecorderPaused = !audioRecorderPaused;
-            final boolean isPaused = audioRecorderPaused;
-            if (isPaused) {
-                if (audioRecorder == null) {
-                    return;
-                }
+            if (!audioRecorderPaused) {
+                if (audioRecorder == null) return;
+                final int account = recordingCurrentAccount;
+                final int guid = recordingGuid;
+                final VoiceFrameBuffer frames = voiceFrames;
+                final TLRPC.TL_document audioToSend = recordingAudio;
+                final File previous = recordingPrevAudioFile;
+                final File segment = recordingAudioFile;
                 sendAfterDone = 4;
-                audioRecorder.stop();
-                audioRecorder.release();
-                audioRecorder = null;
-                recordQueue.postRunnable(() -> {
-                    stopRecord();
-                    final TLRPC.TL_document audioToSend = recordingAudio;
-                    final File recordingAudioFileToSend = joinRecord(recordingPrevAudioFile, recordingAudioFile, audioToSend);
-                    if (audioToSend == null || recordingAudioFileToSend == null) {
+                audioRecorderPaused = true;
+                recordQueue.cancelRunnable(recordRunnable);
+                try {
+                    audioRecorder.stop();
+                } catch (RuntimeException e) {
+                    FileLog.e(e);
+                } finally {
+                    releaseLegacyMicrophone();
+                }
+                fileEncodingQueue.postRunnable(() -> {
+                    if (recordingAudio != audioToSend || recordingAudioFile != segment) {
+                        finishLegacySegment(frames, null, null, null);
                         return;
                     }
+                    final File recordingAudioFileToSend = finishLegacySegment(frames, previous, segment, audioToSend);
+                    if (recordingAudioFileToSend == null) {
+                        if (recordingAudio == audioToSend && recordingAudioFile == segment) {
+                            recordingAudioFile = previous;
+                            recordingPrevAudioFile = null;
+                            AutoDeleteMediaTask.unlockFile(segment);
+                            if (previous == null) recordingAudio = null;
+                        }
+                        reportVoiceRecordingError(account, guid);
+                        return;
+                    }
+                    final byte[] waveform = getWaveform(recordingAudioFileToSend.getAbsolutePath());
                     AndroidUtilities.runOnUIThread(() -> {
+                        if (recordingAudio != audioToSend || recordingAudioFile != recordingAudioFileToSend || !audioRecorderPaused) return;
                         boolean fileExist = recordingAudioFileToSend.exists();
                         if (!fileExist && BuildVars.DEBUG_VERSION) {
                             FileLog.e(new RuntimeException("file not found :( recordTimeCount " + recordTimeCount + " writedFrames" + writtenFrame));
@@ -5228,7 +5307,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                         audioToSend.size = (int) recordingAudioFileToSend.length();
                         TLRPC.TL_documentAttributeAudio attributeAudio = new TLRPC.TL_documentAttributeAudio();
                         attributeAudio.voice = true;
-                        attributeAudio.waveform = getWaveform(recordingAudioFileToSend.getAbsolutePath());
+                        attributeAudio.waveform = waveform;
                         if (attributeAudio.waveform != null) {
                             attributeAudio.flags |= 4;
                         }
@@ -5241,43 +5320,41 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                     });
                 });
             } else {
-                recordQueue.cancelRunnable(recordRunnable);
-                recordQueue.postRunnable(() -> {
-                    recordingPrevAudioFile = recordingAudioFile;
-                    recordingAudioFile = new File(FileLoader.getDirectory(FileLoader.MEDIA_DIR_AUDIO), System.currentTimeMillis() + "_" + FileLoader.getAttachFileName(recordingAudio)) {
-                        @Override
-                        public boolean delete() {
-                            if (BuildVars.LOGS_ENABLED) {
-                                FileLog.e("delete voice file (from resume)");
-                            }
-                            return super.delete();
-                        }
-                    };
-                    if (startRecord(recordingAudioFile.getPath(), sampleRate) == 0) {
-                        AndroidUtilities.runOnUIThread(() -> {
-                            recordStartRunnable = null;
-                            NotificationCenter.getInstance(recordingCurrentAccount).postNotificationName(NotificationCenter.recordStartError, recordingGuid);
-                        });
-                        if (BuildVars.LOGS_ENABLED) {
-                            FileLog.d("cant resume audio encoder");
-                        }
-                        return;
-                    }
-
-                    AndroidUtilities.runOnUIThread(() -> {
-                        requestRecordAudioFocus(true);
-//                        MediaDataController.getInstance(recordingCurrentAccount).pushDraftVoiceMessage(recordDialogId, recordTopicId, null);
-//
-                        audioRecorder = new AudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recordBufferSize);
-                        recordStartTime = System.currentTimeMillis();
-                        writtenFrame = 0;
-                        samplesCount = 0;
-                        fileBuffer.rewind();
-                        audioRecorder.startRecording();
-                        recordQueue.postRunnable(recordRunnable);
-
-                        NotificationCenter.getInstance(recordingCurrentAccount).postNotificationName(NotificationCenter.recordResumed);
-                    });
+                // A failed restart must leave the previous take usable by the preview.
+                if (voiceFrames != null || audioRecorder != null) return;
+                final int account = recordingCurrentAccount;
+                final int guid = recordingGuid;
+                final File pausedFile = recordingAudioFile;
+                File segment = null;
+                try {
+                    segment = File.createTempFile("voice-", "_" + FileLoader.getAttachFileName(recordingAudio),
+                            FileLoader.getDirectory(FileLoader.MEDIA_DIR_AUDIO));
+                    startLegacyRecorder(segment);
+                } catch (IOException | RuntimeException e) {
+                    FileLog.e(e);
+                    if (segment != null) segment.delete();
+                    reportVoiceRecordingError(account, guid);
+                    return;
+                }
+                if (recordingAudioFile != pausedFile || recordingAudio == null) {
+                    releaseLegacyMicrophone();
+                    finishLegacySegment(voiceFrames, null, null, null);
+                    segment.delete();
+                    return;
+                }
+                AutoDeleteMediaTask.lockFile(segment);
+                recordingPrevAudioFile = pausedFile;
+                recordingAudioFile = segment;
+                audioRecorderPaused = false;
+                sendAfterDone = 0;
+                recordStartTime = System.currentTimeMillis();
+                writtenFrame = 0;
+                samplesCount = 0;
+                recordQueue.postRunnable(recordRunnable);
+                AndroidUtilities.runOnUIThread(() -> {
+                    if (recordingGuid != guid || recordingCurrentAccount != account || audioRecorderPaused || recordingAudio == null) return;
+                    requestRecordAudioFocus(true);
+                    NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.recordResumed);
                 });
             }
         });
@@ -5322,7 +5399,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
         }
 
         recordQueue.postRunnable(recordStartRunnable = () -> {
-            if (audioRecorder != null) {
+            if (audioRecorder != null || voiceFrames != null) {
                 AndroidUtilities.runOnUIThread(() -> {
                     recordStartRunnable = null;
                     NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.recordStartError, guid);
@@ -5336,7 +5413,7 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             sendAfterDone = 0;
             recordingAudio = new TLRPC.TL_document();
             recordingGuid = guid;
-            recordingAudio.file_reference = new byte[0];
+            recordingCurrentAccount = currentAccount;
             recordingAudio.dc_id = Integer.MIN_VALUE;
             recordingAudio.id = SharedConfig.getLastLocalId();
             recordingAudio.user_id = UserConfig.getInstance(currentAccount).getClientUserId();
@@ -5359,19 +5436,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
             }
             AutoDeleteMediaTask.lockFile(recordingAudioFile);
             try {
-                if (startRecord(recordingAudioFile.getPath(), sampleRate) == 0) {
-                    AndroidUtilities.runOnUIThread(() -> {
-                        recordStartRunnable = null;
-                        NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.recordStartError, guid);
-                    });
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("cant init encoder");
-                    }
-                    return;
-                }
-
+                startLegacyRecorder(recordingAudioFile);
                 audioRecorderPaused = false;
-                audioRecorder = new AudioRecord(MediaRecorder.AudioSource.DEFAULT, sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, recordBufferSize);
                 recordStartTime = System.currentTimeMillis();
                 recordTimeCount = 0;
                 writtenFrame = 0;
@@ -5380,39 +5446,22 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 recordMonoForumPeerId = monoForumPeerId;
                 recordMonoForumSuggestionParams = suggestionParams;
                 recordTopicId = replyToTopMsg == null ? 0 : MessageObject.getTopicId(currentAccount, replyToTopMsg.messageOwner, false);
-                recordingCurrentAccount = currentAccount;
                 recordReplyingMsg = replyToMsg;
                 recordReplyingTopMsg = replyToTopMsg;
                 recordReplyingStory = replyStory;
                 recordSendMessageChatArguments = sendMessageChatArguments;
-                fileBuffer.rewind();
-                AudioEnhance.INSTANCE.initVoiceEnhance(audioRecorder);
-
-                audioRecorder.startRecording();
             } catch (Exception e) {
                 FileLog.e(e);
+                if (audioRecorder != null) {
+                    releaseLegacyMicrophone();
+                    finishLegacySegment(voiceFrames, null, null, null);
+                }
                 recordingAudio = null;
-                stopRecord();
                 AutoDeleteMediaTask.unlockFile(recordingAudioFile);
                 recordingAudioFile.delete();
                 recordingAudioFile = null;
-                if (recordingPrevAudioFile != null) {
-                    recordingPrevAudioFile.delete();
-                    recordingPrevAudioFile = null;
-                }
-                try {
-                    AudioEnhance.INSTANCE.releaseVoiceEnhance();
-                    audioRecorder.release();
-                    audioRecorder = null;
-                } catch (Exception e2) {
-                    FileLog.e(e2);
-                }
-                setBluetoothScoOn(false);
-
-                AndroidUtilities.runOnUIThread(() -> {
-                    recordStartRunnable = null;
-                    NotificationCenter.getInstance(currentAccount).postNotificationName(NotificationCenter.recordStartError, guid);
-                });
+                recordStartRunnable = null;
+                reportVoiceRecordingError(currentAccount, guid);
                 return;
             }
 
@@ -5503,84 +5552,78 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
     }
 
     private void stopRecordingInternal(final int send, boolean notify, int scheduleDate, boolean once, long payStars) {
+        final VoiceFrameBuffer frames = voiceFrames;
+        final int account = recordingCurrentAccount;
+        final int guid = recordingGuid;
         if (send != 0 && recordingAudioFile != null) {
             final TLRPC.TL_document audioToSend = recordingAudio;
             final File recordingAudioFileToSend_ = recordingAudioFile;
             final File recordingPrevAudioFileToSend_ = recordingPrevAudioFile;
+            final long dialogId = recordDialogId, topicId = recordTopicId, monoForumPeer = recordMonoForumPeerId;
+            final MessageObject replyingMsg = recordReplyingMsg, replyingTopMsg = recordReplyingTopMsg;
+            final MessageSuggestionParams suggestionParams = recordMonoForumSuggestionParams;
+            final TL_stories.StoryItem replyingStory = recordReplyingStory;
+            final SendMessageChatArguments chatArguments = recordSendMessageChatArguments;
             if (BuildVars.LOGS_ENABLED) {
                 FileLog.d("stop recording internal filename " + (recordingAudioFile.getPath()));
             }
             fileEncodingQueue.postRunnable(() -> {
-                stopRecord();
-                final File recordingAudioFileToSend = joinRecord(recordingPrevAudioFileToSend_, recordingAudioFileToSend_, audioToSend);
-                if (recordingAudioFileToSend == null) {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("stop recording recordingAudioFileToSend == null in queue");
-                    }
+                final File recordingAudioFileToSend = finishLegacySegment(frames, recordingPrevAudioFileToSend_, recordingAudioFileToSend_, audioToSend);
+                if (recordingAudioFileToSend == null || !recordingAudioFileToSend.isFile()) {
+                    AutoDeleteMediaTask.unlockFile(recordingPrevAudioFileToSend_);
+                    AutoDeleteMediaTask.unlockFile(recordingAudioFileToSend_);
+                    reportVoiceRecordingError(account, guid);
                     return;
                 }
-                if (BuildVars.LOGS_ENABLED) {
-                    FileLog.d("stop recording internal in queue " + (recordingAudioFileToSend.exists() + " " + recordingAudioFileToSend.length()));
-                }
+                final long duration = recordTimeCount;
+                final long length = recordingAudioFileToSend.length();
+                final byte[] waveform = getWaveform(recordingAudioFileToSend.getAbsolutePath());
                 AndroidUtilities.runOnUIThread(() -> {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.d("stop recording internal " + (recordingAudioFileToSend == null ? "null" : recordingAudioFileToSend.exists() + " " + recordingAudioFileToSend.length() + " " + " recordTimeCount " + recordTimeCount + " writedFrames" + writtenFrame));
-                    }
-                    boolean fileExist = recordingAudioFileToSend != null && recordingAudioFileToSend.exists();
-                    if (!fileExist && BuildVars.DEBUG_VERSION) {
-                        FileLog.e(new RuntimeException("file not found :( recordTimeCount " + recordTimeCount + " writedFrames" + writtenFrame));
-                    }
-                    MediaDataController.getInstance(recordingCurrentAccount).pushDraftVoiceMessage(recordDialogId, recordTopicId, null);
-                    audioToSend.date = ConnectionsManager.getInstance(recordingCurrentAccount).getCurrentTime();
-                    audioToSend.size = recordingAudioFileToSend == null ? 0 : (int) recordingAudioFileToSend.length();
+                    MediaDataController.getInstance(account).pushDraftVoiceMessage(dialogId, topicId, null);
+                    audioToSend.date = ConnectionsManager.getInstance(account).getCurrentTime();
+                    audioToSend.size = length;
                     TLRPC.TL_documentAttributeAudio attributeAudio = new TLRPC.TL_documentAttributeAudio();
                     attributeAudio.voice = true;
-                    attributeAudio.waveform = getWaveform(recordingAudioFileToSend.getAbsolutePath());
+                    attributeAudio.waveform = waveform;
                     if (attributeAudio.waveform != null) {
                         attributeAudio.flags |= 4;
                     }
-                    long duration = recordTimeCount;
-                    attributeAudio.duration = recordTimeCount / 1000.0;
+                    attributeAudio.duration = duration / 1000.0;
                     audioToSend.attributes.clear();
                     audioToSend.attributes.add(attributeAudio);
                     if (duration > 700) {
-                        NotificationCenter.getInstance(recordingCurrentAccount).postNotificationName(NotificationCenter.beforeAudioDidSent, recordingGuid, send == 2 ? audioToSend : null, send == 2 ? recordingAudioFileToSend.getAbsolutePath() : null);
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.beforeAudioDidSent, guid, send == 2 ? audioToSend : null, send == 2 ? recordingAudioFileToSend.getAbsolutePath() : null);
                         if (send == 1) {
-                            SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(audioToSend, null, recordingAudioFileToSend.getAbsolutePath(), recordDialogId, recordReplyingMsg, recordReplyingTopMsg, null, null, null, null, notify, scheduleDate, 0, once ? 0x7FFFFFFF : 0, null, null, false);
-                            params.monoForumPeer = recordMonoForumPeerId;
-                            params.suggestionParams = recordMonoForumSuggestionParams;
-                            params.replyToStoryItem = recordReplyingStory;
-                            params.sendMessageChatArguments = recordSendMessageChatArguments;
+                            SendMessagesHelper.SendMessageParams params = SendMessagesHelper.SendMessageParams.of(audioToSend, null, recordingAudioFileToSend.getAbsolutePath(), dialogId, replyingMsg, replyingTopMsg, null, null, null, null, notify, scheduleDate, 0, once ? 0x7FFFFFFF : 0, null, null, false);
+                            params.monoForumPeer = monoForumPeer;
+                            params.suggestionParams = suggestionParams;
+                            params.replyToStoryItem = replyingStory;
+                            params.sendMessageChatArguments = chatArguments;
                             params.payStars = payStars;
-                            SendMessagesHelper.getInstance(recordingCurrentAccount).sendMessage(params);
+                            SendMessagesHelper.getInstance(account).sendMessage(params);
                         }
-                        NotificationCenter.getInstance(recordingCurrentAccount).postNotificationName(NotificationCenter.audioDidSent, recordingGuid, send == 2 ? audioToSend : null, send == 2 ? recordingAudioFileToSend.getAbsolutePath() : null);
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.audioDidSent, guid, send == 2 ? audioToSend : null, send == 2 ? recordingAudioFileToSend.getAbsolutePath() : null);
                     } else {
-                        NotificationCenter.getInstance(recordingCurrentAccount).postNotificationName(NotificationCenter.audioRecordTooShort, recordingGuid, false, (int) duration);
-                        if (recordingAudioFileToSend != null) {
-                            AutoDeleteMediaTask.unlockFile(recordingAudioFileToSend);
-                            recordingAudioFileToSend.delete();
-                        }
+                        NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.audioRecordTooShort, guid, false, (int) duration);
+                        AutoDeleteMediaTask.unlockFile(recordingAudioFileToSend);
+                        recordingAudioFileToSend.delete();
                     }
-                    requestRecordAudioFocus(false);
+                    if (recordingGuid == guid && recordingCurrentAccount == account) requestRecordAudioFocus(false);
                 });
             });
         } else {
-            AutoDeleteMediaTask.unlockFile(recordingAudioFile);
-            if (recordingAudioFile != null) {
-                recordingAudioFile.delete();
-            }
+            final File discarded = recordingAudioFile;
+            AutoDeleteMediaTask.unlockFile(recordingPrevAudioFile);
+            fileEncodingQueue.postRunnable(() -> {
+                finishLegacySegment(frames, null, null, null);
+                if (discarded != null) {
+                    AutoDeleteMediaTask.unlockFile(discarded);
+                    discarded.delete();
+                }
+            });
             requestRecordAudioFocus(false);
         }
-        try {
-            AudioEnhance.INSTANCE.releaseVoiceEnhance();
-            if (audioRecorder != null) {
-                audioRecorder.release();
-                audioRecorder = null;
-            }
-        } catch (Exception e) {
-            FileLog.e(e);
-        }
+        releaseLegacyMicrophone();
         recordingAudio = null;
         recordingPrevAudioFile = null;
         recordingAudioFile = null;
@@ -5611,6 +5654,8 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 ignoreOnPause = false;
                 return;
             }
+            final int account = recordingCurrentAccount;
+            final int guid = recordingGuid;
             try {
                 sendAfterDone = send;
                 sendAfterDoneNotify = notify;
@@ -5618,23 +5663,22 @@ public class MediaController implements AudioManager.OnAudioFocusChangeListener,
                 sendAfterDoneOnce = once;
                 sendAfterDonePayStars = payStars;
                 audioRecorder.stop();
-                setBluetoothScoOn(false);
-            } catch (Exception e) {
+            } catch (RuntimeException e) {
                 FileLog.e(e);
-                if (recordingAudioFile != null) {
-                    if (BuildVars.LOGS_ENABLED) {
-                        FileLog.e("delete voice file");
-                    }
-                    recordingAudioFile.delete();
-                }
+                sendAfterDone = 0;
+                recordQueue.cancelRunnable(recordRunnable);
+                stopRecordingInternal(0, false, 0, false, 0);
+                reportVoiceRecordingError(account, guid);
+                return;
             }
+            setBluetoothScoOn(false);
             if (send == 0) {
                 stopRecordingInternal(0, false, 0, false, 0);
             }
             try {
                 if (!NekoConfig.disableVibration.Bool()) feedbackView.performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP, HapticFeedbackConstants.FLAG_IGNORE_GLOBAL_SETTING);
             } catch (Exception ignore) {}
-            AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(recordingCurrentAccount).postNotificationName(NotificationCenter.recordStopped, recordingGuid, send == 2 ? 1 : 0));
+            AndroidUtilities.runOnUIThread(() -> NotificationCenter.getInstance(account).postNotificationName(NotificationCenter.recordStopped, guid, send == 2 ? 1 : 0));
         });
     }
 
